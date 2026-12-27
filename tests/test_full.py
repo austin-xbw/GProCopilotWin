@@ -43,14 +43,16 @@ class MockReject(Exception):
 class MockAgent:
     """实现协议 v3 的最小显示器端模拟器，记录收到的全部命令。"""
 
-    def __init__(self):
+    def __init__(self, port: int = 0):
         self.device_id = secrets.token_hex(16)
         self.token = secrets.token_hex(32)
         self.commands: list[tuple[str, dict]] = []
         self.lock = threading.Lock()
+        self.conns: set = set()
+        self.drop_ping = False
         self.srv = socket.socket()
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.srv.bind(("127.0.0.1", 0))
+        self.srv.bind(("127.0.0.1", port))
         self.srv.listen(2)
         self.port = self.srv.getsockname()[1]
         self.stop = threading.Event()
@@ -96,6 +98,8 @@ class MockAgent:
     def _session(self, conn):
         conn.settimeout(5)
         nonce = secrets.token_hex(32)
+        with self.lock:
+            self.conns.add(conn)
 
         def send(obj):
             conn.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
@@ -114,6 +118,8 @@ class MockAgent:
                                 hashlib.sha256).hexdigest()
             assert auth["proof"] == expected
             send({"t": "auth", "ok": True})
+            # 与真实 Agent 一致：认证后读超时为 0（不因空闲关闭连接）
+            conn.settimeout(None)
             buf = b""
             while not self.stop.is_set():
                 chunk = conn.recv(65536)
@@ -123,6 +129,10 @@ class MockAgent:
                 while b"\n" in buf:
                     raw, _, buf = buf.partition(b"\n")
                     req = json.loads(raw)
+                    if req["cmd"] == "ping" and self.drop_ping:
+                        with self.lock:
+                            self.commands.append(("ping", {}))
+                        continue
                     try:
                         body = self._handle(req["cmd"], req.get("p") or {})
                         send({"t": "res", "id": req["id"], "ok": True, "b": body})
@@ -132,17 +142,41 @@ class MockAgent:
             pass
         finally:
             conn.close()
+            with self.lock:
+                self.conns.discard(conn)
+
+    def drop_clients(self) -> None:
+        """强制断开所有已建立的客户端连接（模拟显示器端掉线/网络中断）。"""
+        with self.lock:
+            conns = list(self.conns)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _handle(self, cmd, p):
         with self.lock:
             self.commands.append((cmd, dict(p)))
         if cmd == "setting.getBatch":
             return {"values": {k: self.settings.get(k, "2") for k in p.get("keys", [])}}
+        if cmd == "ping":
+            return {"pong": int(time.time() * 1000)}
         if cmd == "setting.set":
             self.settings[p["key"]] = str(p["value"])
             return {"ok": True}
         if cmd == "jni.batchGet":
-            return {"values": {k: str(self.jni.get(k, "2")) for k in p.get("keys", [])}}
+            values = {}
+            for key in p.get("keys", []):
+                if key == "g_disp__disp_back_light":
+                    values[key] = str(self.state["backlight"])
+                else:
+                    values[key] = str(self.jni.get(key, "2"))
+            return {"values": values}
         if cmd == "jni.set":
             key = p.get("key", "")
             value = int(p.get("value", 0))
@@ -218,7 +252,11 @@ class MockAgent:
 
     def close(self):
         self.stop.set()
-        self.srv.close()
+        self.drop_clients()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
 
 
 def pump(app, seconds: float = 0.4):
@@ -322,6 +360,10 @@ def main():
     from core.credentials import clear_credentials
     clear_credentials()
     win = MainWindow()
+    # 测试隔离：停止真实的 Windows HDR 周期查询，避免后台线程覆盖测试桩状态
+    # 或真的切换本机 HDR 开关（各节需要时自行设置 win._win_hdr_state / 打桩）
+    win._hdr_timer.stop()
+    win._win_hdr_querying = True
     win.resize(1060, 700)
     win.show()
     pump(app, 0.2)
@@ -667,7 +709,14 @@ def main():
           "HDR 信号下 AI 推荐自动落到 HDR 电影模式")
     a.clear(); b.clear()
     win._apply_ai_recommendation()
-    pump(app, 0.6)
+    # 套用经统一通道写入并回读校验（两台显示器依次处理），等待写入落到目标机
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        pump(app, 0.1)
+        if all(any(c == "jni.set" and p.get("key") == "g_video__picture_mode"
+                   for c, p in mock.commands) for mock in (a, b)):
+            break
+    pump(app, 0.3)
     modes = [p.get("value") for c, p in target.commands
              if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
     check(modes == [C.PICTURE_MODE_TO_MTK[17]], "AI 推荐一键套用下发 HDR 电影模式")
@@ -1726,6 +1775,197 @@ def main():
           "全局样式表包含胶囊圆角与选中悬停态")
     check(len({b.width() for b in win.game_preset.buttons.values()}) <= 2,
           "游戏子模式按钮列宽对齐")
+
+    print("\n=== 18. 连接保活 / 断线自动重连 / 心跳超时 / ADB 兜底 / 通知去重 ===")
+    from core import protocol as _PROTO
+    _old_hb = (_PROTO.HEARTBEAT_INTERVAL, _PROTO.HEARTBEAT_TIMEOUT)
+    _old_backoff = DisplayManager.RECONNECT_BACKOFF
+    _PROTO.HEARTBEAT_INTERVAL, _PROTO.HEARTBEAT_TIMEOUT = 0.25, 0.6
+    DisplayManager.RECONNECT_BACKOFF = (0.15, 0.2, 0.25, 0.3, 0.3)
+    c = None
+    mgr2 = None
+    mgr3 = None
+    c3 = None
+    c4 = None
+    try:
+        c = MockAgent()
+        statuses: list[str] = []
+        reconnected: list[str] = []
+        revives: list[str] = []
+        logs2: list[str] = []
+        mgr2 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: logs2.append(m),
+            on_status=statuses.append,
+            on_reconnected=reconnected.append,
+            adb_revive=lambda h: (revives.append(h) or True, "ADB 测试拉起 Agent 服务"),
+        )
+        mgr2.sessions.clear()
+        mgr2.primary_id = None
+        s2 = mgr2.add_device(c.cred)
+        check(mgr2.connect_all() == {c.device_id: True}, "重连测试会话初始连接成功")
+
+        # 18.1 空闲心跳
+        time.sleep(0.9)
+        check(c.count("ping") >= 2,
+              f"连接空闲时按间隔发送心跳 ping（0.9s 内 {c.count('ping')} 次）")
+
+        # 18.2 显示器端断开（FIN）→ 自动重连 + 回调 + 业务恢复
+        old_client = s2.client
+        c.drop_clients()
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not (s2.connected and reconnected):
+            time.sleep(0.05)
+        check(s2.connected and s2.client is not old_client,
+              "显示器端主动断开后自动重连成功")
+        check(bool(reconnected) and reconnected[-1] == s2.key
+              and any("已重新连接" in m for m in statuses),
+              "重连成功发出状态提示并触发 on_reconnected 回调")
+        check(not revives, "首次 TCP 重连成功时不触发 ADB 兜底")
+        c.clear()
+        s2.controller.set_backlight(57)
+        check(c.last("backlight.set") == {"value": 57}, "重连后控制命令恢复正常")
+
+        # 18.3 快照去重：状态未变化的周期回读不重复通知界面
+        ctrl2 = s2.controller
+        orig_change = ctrl2.on_change
+        notif: list[int] = []
+        ctrl2.on_change = lambda snap: notif.append(1)
+        time.sleep(0.3)
+        ctrl2._last_notify_sig = None   # 模拟首帧通知后再次周期回读
+        ctrl2.refresh("overview", wait=True)
+        n_after_first = len(notif)
+        ctrl2.refresh("overview", wait=True)
+        check(n_after_first == 1 and len(notif) == 1,
+              f"状态未变化时重复刷新不重复通知界面 (first={n_after_first}, total={len(notif)})")
+        ctrl2.on_change = orig_change
+
+        # 18.4 静默断线（心跳不回包）+ TCP 不可达 → ADB 兜底拉起 Agent
+        c.srv.close()
+        c.drop_ping = True
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not revives:
+            time.sleep(0.05)
+        joined = logs2 + statuses
+        check(any("心跳超时" in m for m in joined),
+              "静默断线由心跳超时检测并进入自动重连")
+        check(bool(revives) and revives[0] == s2.cred.host,
+              "连续 TCP 重连失败后调用 ADB 兜底拉起显示器端 Agent")
+
+        # 18.5 ADB 兜底诊断：端口探测 / 自启动加固命令 / 未开 ADB 时给出可操作提示并在重连后清除
+        from core import provisioning as P
+        _probe_srv = socket.socket()
+        _probe_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _probe_srv.bind(("127.0.0.1", 0))
+        _probe_srv.listen(1)
+        _probe_port = _probe_srv.getsockname()[1]
+        try:
+            check(P._probe_adb_port("127.0.0.1", _probe_port, 0.5) == "open",
+                  "5555 端口探测：监听中识别为 open")
+        finally:
+            try:
+                _probe_srv.close()
+            except OSError:
+                pass
+        check(P._classify_probe_error(ConnectionRefusedError(10061, "refused")) == "refused"
+              and P._classify_probe_error(TimeoutError("timed out")) == "unreachable",
+              "5555 端口探测：拒连与超时分别归类为 refused / unreachable")
+
+        _hint_off = ("显示器在线但无线 ADB 未开启：请在显示器「设置 → 账号与安全 → ADB 调试」"
+                     "重新设为「允许」")
+        _old_locate, _old_probe = P.locate_adb, P._probe_adb_port
+        P.locate_adb = lambda: "adb"
+        P._probe_adb_port = lambda host, port=5555, timeout=1.2: "refused"
+        try:
+            _ok, _code, _detail = P.revive_agent_via_adb("127.0.0.1")
+        finally:
+            P.locate_adb, P._probe_adb_port = _old_locate, _old_probe
+        check(not _ok and _code == P.ADB_REVIVE_OFF and "ADB 调试" in _detail,
+              f"ADB 兜底区分「ADB 调试被重置」并给出操作指引 (code={_code})")
+
+        class _FakeAdbRunner:
+            def __init__(self):
+                self.shells: list[str] = []
+            def shell(self, serial, cmd, timeout=15.0):
+                self.shells.append(cmd)
+                if "query-receivers" in cmd:
+                    return "com.silencelee.agent/.BootReceiver\ncom.other.app/.Boot\n"
+                return ""
+
+        _fr = _FakeAdbRunner()
+        P._harden_agent_autostart(_fr, "10.0.0.9:5555")
+        _joined = "\n".join(_fr.shells)
+        check("pm enable com.silencelee.agent" in _joined
+              and "cmd deviceidle whitelist +com.silencelee.agent" in _joined
+              and "START_FOREGROUND allow" in _joined
+              and "AUTO_START allow" in _joined
+              and "pm enable com.silencelee.agent/.BootReceiver" in _joined
+              and "com.other.app" not in _joined,
+              "配对 / ADB 兜底加固 Agent 自启动（白名单、前台启动、HyperOS 自启动、BOOT_COMPLETED 接收器）")
+
+        c3 = MockAgent()
+        statuses3: list[str] = []
+        mgr3 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: None,
+            on_status=statuses3.append,
+            adb_revive=lambda h: (False, P.ADB_REVIVE_OFF, _hint_off),
+        )
+        mgr3.sessions.clear()
+        mgr3.primary_id = None
+        s3 = mgr3.add_device(c3.cred)
+        check(mgr3.connect_one(s3.key) and s3.connected, "提示测试会话初始连接成功")
+        _port3 = c3.port
+        c3.srv.close()
+        c3.drop_clients()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not s3.hint_short:
+            time.sleep(0.05)
+        check(s3.hint_short == "需重开 ADB" and s3.hint == _hint_off
+              and any("需要处理" in m and "ADB 调试" in m for m in statuses3),
+              f"ADB 未开启时重连给出可操作提示 (hint_short={s3.hint_short!r})")
+
+        class _PillMgr:
+            def __init__(self, sess):
+                self.sessions = {sess.key: sess}
+                self.primary_id = sess.key
+            def connected_sessions(self):
+                return []
+            def all_sessions(self):
+                return list(self.sessions.values())
+
+        _old_mgr = win.manager
+        try:
+            win.manager = _PillMgr(s3)
+            win._update_status_pill()
+            check("未连接 · 需重开 ADB" == win.side_status_label.text()
+                  and _hint_off in win.side_status_pill.toolTip(),
+                  f"状态胶囊显示操作提示与完整 tooltip (text={win.side_status_label.text()!r})")
+        finally:
+            win.manager = _old_mgr
+            win._update_status_pill()
+
+        # 恢复显示器在线（同端口、同凭据）→ 自动重连成功并清除提示
+        c4 = MockAgent(port=_port3)
+        c4.device_id, c4.token = c3.device_id, c3.token
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not s3.connected:
+            time.sleep(0.05)
+        check(s3.connected and s3.hint == "" and s3.hint_short == "",
+              "显示器恢复在线后自动重连成功并清除 ADB 提示")
+    finally:
+        if mgr3 is not None:
+            mgr3.close_all()
+        if c4 is not None:
+            c4.close()
+        if c3 is not None:
+            c3.close()
+        if mgr2 is not None:
+            mgr2.close_all()
+        if c is not None:
+            c.close()
+        _PROTO.HEARTBEAT_INTERVAL, _PROTO.HEARTBEAT_TIMEOUT = _old_hb
+        DisplayManager.RECONNECT_BACKOFF = _old_backoff
 
     # 还原默认设置并清理
     s_obj = load_settings()

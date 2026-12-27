@@ -699,7 +699,13 @@ class QuickPanel(QWidget):
         primary = self.main_win.manager.primary_session()
         snap = primary.controller.snapshot if primary and primary.controller else None
         if snap is None:
-            self.status.setText("未连接")
+            hint_sess = next(
+                (s for s in self.main_win.manager.all_sessions()
+                 if not s.connected and getattr(s, "hint_short", "")),
+                None,
+            )
+            self.status.setText(
+                f"未连接 · {hint_sess.hint_short}" if hint_sess else "未连接")
             self.status.setStyleSheet(f"color: {c['muted']};")
             self.ball.set_connected(False)
             self._syncing = True

@@ -38,6 +38,15 @@ APK_CACHE = APP_DIR / "runtime" / "GProCopilotAgent.apk"
 # 显示器端为 Android 14（API 34）；低于该版本的设备（如老 Android 电视 4.2）装不上 Agent
 MONITOR_MIN_SDK = 30
 
+# ADB 兜底诊断码：供重连逻辑区分「显示器离线/休眠」与「ADB 调试开关被重置 / 授权被撤销」，
+# 从而在界面上给出可操作提示，而不是笼统的“连不上”。
+ADB_REVIVE_OK = "ok"
+ADB_REVIVE_NO_TOOL = "no_tool"
+ADB_REVIVE_OFF = "adb_off"              # 5555 端口拒连：主机在线但 ADB 调试已关
+ADB_REVIVE_UNREACHABLE = "unreachable"  # 主机不可达：关机 / 休眠 / 不在同一 Wi-Fi
+ADB_REVIVE_UNAUTHORIZED = "unauthorized"  # 授权被撤销：需在显示器弹窗点允许
+ADB_REVIVE_START_FAILED = "start_failed"
+
 
 class ProvisionError(Exception):
     pass
@@ -316,6 +325,45 @@ class AdbRunner:
         self.run(["disconnect", serial], timeout=4.0)
 
 
+def _harden_agent_autostart(runner: "AdbRunner", serial: str) -> None:
+    """尽力加固 Agent 的后台保活与开机自启（纯 best-effort，任何失败都静默忽略）。
+
+    - 白名单：Doze 电池优化白名单 + 后台运行 / 前台服务启动 AppOps；
+    - 小米 / HyperOS 专有自启动 op（AUTO_START），支持时生效；
+    - 显式 pm enable BOOT_COMPLETED 接收器组件，避免被系统置为 disabled。
+    """
+    try:
+        runner.shell(serial, f"pm enable {AGENT_PACKAGE}", timeout=8.0)
+    except Exception:
+        pass
+    try:
+        runner.shell(
+            serial,
+            f"cmd deviceidle whitelist +{AGENT_PACKAGE}; "
+            f"cmd appops set {AGENT_PACKAGE} RUN_IN_BACKGROUND allow; "
+            f"cmd appops set {AGENT_PACKAGE} RUN_ANY_IN_BACKGROUND allow; "
+            f"cmd appops set {AGENT_PACKAGE} START_FOREGROUND allow; "
+            f"cmd appops set {AGENT_PACKAGE} AUTO_START allow",
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+    try:
+        out = runner.shell(
+            serial,
+            "cmd package query-receivers --components -a android.intent.action.BOOT_COMPLETED",
+            timeout=8.0,
+        )
+        comps = [ln.strip() for ln in out.splitlines()
+                 if ln.strip().startswith(AGENT_PACKAGE + "/")]
+        if not comps:
+            comps = [f"{AGENT_PACKAGE}/.BootReceiver"]
+        for comp in comps[:4]:
+            runner.shell(serial, f"pm enable {comp}", timeout=5.0)
+    except Exception:
+        pass
+
+
 def pair_device(
     host: str,
     progress: Optional[Callable[[str], None]] = None,
@@ -374,9 +422,7 @@ def pair_device(
         say("正在授予 Agent 权限…")
         runner.shell(serial, f"pm grant {AGENT_PACKAGE} android.permission.WRITE_SECURE_SETTINGS")
         runner.shell(serial, f"pm grant {AGENT_PACKAGE} android.permission.POST_NOTIFICATIONS")
-        runner.shell(serial, f"cmd deviceidle whitelist +{AGENT_PACKAGE}")
-        runner.shell(serial, f"cmd appops set {AGENT_PACKAGE} RUN_IN_BACKGROUND allow")
-        runner.shell(serial, f"cmd appops set {AGENT_PACKAGE} RUN_ANY_IN_BACKGROUND allow")
+        _harden_agent_autostart(runner, serial)
 
         say("正在启动 Agent 服务…")
         runner.shell(serial, f"am start-foreground-service -n {AGENT_PACKAGE}/{AGENT_SERVICE}")
@@ -430,6 +476,95 @@ def pair_device(
         return cred
     finally:
         runner.disconnect(serial)
+
+
+def _classify_probe_error(exc: OSError) -> str:
+    """把 TCP 预检异常归类为 refused（端口拒连）或 unreachable（超时/不可达）。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused"
+    if getattr(exc, "winerror", None) == 10061 or getattr(exc, "errno", None) in (61, 111):
+        return "refused"
+    return "unreachable"
+
+
+def _probe_adb_port(host: str, port: int = 5555, timeout: float = 1.2) -> str:
+    """TCP 预检 5555 端口，区分「主机在线但 ADB 未开」与「主机不可达」。"""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return "open"
+    except OSError as exc:
+        return _classify_probe_error(exc)
+
+
+def revive_agent_via_adb(host: str) -> tuple[bool, str, str]:
+    """重连连续失败时的 ADB 兜底：连接无线 ADB 并拉起显示器端 Agent 服务。
+
+    返回 ``(是否成功, 诊断码, 中文详情)``，诊断码见 ``ADB_REVIVE_*``：
+    - ``adb_off``：显示器在线但 5555 未监听 → 需在显示器上重新打开「ADB 调试」；
+    - ``unauthorized``：5555 可达但授权被撤销 → 需在显示器弹窗点「允许」；
+    - ``unreachable``：显示器关机 / 休眠 / 不在同一 Wi-Fi；
+    - ``start_failed``：ADB 已连上但拉起服务失败或进程未出现。
+
+    等价于手动「重新打开 ADB」：显示器端 Agent 服务被系统杀掉或
+    TCP 端口不再监听时，通过 ADB 重启前台服务后由调用方继续 TCP 重连。
+    """
+    try:
+        adb = locate_adb()
+    except ProvisionError as exc:
+        return False, ADB_REVIVE_NO_TOOL, str(exc)
+
+    port_state = _probe_adb_port(host)
+    if port_state == "refused":
+        return (False, ADB_REVIVE_OFF,
+                "显示器在线但无线 ADB 未开启：请在显示器「设置 → 账号与安全 → ADB 调试」重新设为「允许」")
+
+    serial = f"{host}:5555"
+    runner = AdbRunner(adb)
+    auth_msg = "显示器尚未授权本机 ADB：请在显示器弹出的授权框点「允许」并勾选「始终允许」"
+    try:
+        _, out = runner.run(["connect", serial], timeout=6.0)
+        low = (out or "").lower()
+        if "unauthorized" in low or "unauthenticated" in low or "authenticate" in low:
+            return False, ADB_REVIVE_UNAUTHORIZED, auth_msg
+        if "refused" in low or "10061" in low or "actively refused" in low:
+            return (False, ADB_REVIVE_OFF,
+                    "显示器在线但无线 ADB 未开启：请在显示器「设置 → 账号与安全 → ADB 调试」重新设为「允许」")
+        if "connected to" not in low and "already connected" not in low:
+            return (False, ADB_REVIVE_UNREACHABLE,
+                    "连不上显示器网络：显示器可能已关机、休眠或不在同一 Wi-Fi")
+        _, state = runner.run(["-s", serial, "get-state"], timeout=5.0)
+        st = (state or "").strip().lower()
+        if "unauthorized" in st or "authenticate" in st:
+            return False, ADB_REVIVE_UNAUTHORIZED, auth_msg
+        if st != "device":
+            first = st.splitlines()[0] if st else "未知"
+            return False, ADB_REVIVE_UNREACHABLE, f"无线 ADB 设备暂不可用（状态：{first}）"
+
+        _harden_agent_autostart(runner, serial)
+        code, out2 = runner.run(
+            ["-s", serial, "shell",
+             f"am start-foreground-service -n {AGENT_PACKAGE}/{AGENT_SERVICE}"],
+            timeout=8.0,
+        )
+        detail = (out2 or "").strip()[-120:]
+        if code != 0 or "error" in detail.lower():
+            return False, ADB_REVIVE_START_FAILED, f"ADB 拉起 Agent 服务失败：{detail or '无响应'}"
+        for _ in range(4):
+            _, pid = runner.run(["-s", serial, "shell", f"pidof {AGENT_PACKAGE}"], timeout=4.0)
+            if (pid or "").strip():
+                return True, ADB_REVIVE_OK, "已通过 ADB 拉起显示器端 Agent 服务"
+            time.sleep(0.25)
+        return (False, ADB_REVIVE_START_FAILED,
+                "ADB 已发出启动指令但 Agent 进程未出现（可能被显示器系统拦截，请在设置中允许 Agent 自启动）")
+    except subprocess.TimeoutExpired:
+        return False, ADB_REVIVE_UNREACHABLE, "ADB 命令超时，显示器可能已休眠或掉线"
+    except Exception as exc:
+        return False, ADB_REVIVE_START_FAILED, f"ADB 操作异常：{exc}"
+    finally:
+        try:
+            runner.run(["disconnect", serial], timeout=4.0)
+        except Exception:
+            pass
 
 
 def unpair_device() -> None:

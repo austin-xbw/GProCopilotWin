@@ -25,6 +25,9 @@ MAX_LINE_BYTES = 1024 * 1024
 HANDSHAKE_TIMEOUT = 5.0
 REQUEST_TIMEOUT = 2.0
 WRITE_TIMEOUT = 5.0
+# 空闲时每 8 秒发一次 ping：既防止 Wi-Fi / 路由器回收空闲连接，也能及时发现静默断线
+HEARTBEAT_INTERVAL = 8.0
+HEARTBEAT_TIMEOUT = 3.5
 CMD_RE = re.compile(r"^[a-z][A-Za-z0-9.]*$")
 
 
@@ -145,6 +148,12 @@ class AgentClient:
         self._event_handler: Optional[Callable[[StateEvent], None]] = None
         self._failure_handler: Optional[Callable[[Exception], None]] = None
         self._log: Optional[Callable[[str, str], None]] = None
+        # 心跳（连接存活检测）：模块级常量在实例初始化时读取，便于测试调整
+        self._heartbeat_interval = float(HEARTBEAT_INTERVAL)
+        self._heartbeat_timeout = float(HEARTBEAT_TIMEOUT)
+        self._hb_stop = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._last_rx = time.monotonic()
 
     def set_handlers(
         self,
@@ -174,9 +183,19 @@ class AgentClient:
                 raise ProtocolError("连接已建立")
             self._closing = False
             self._pending.clear()
+        self._hb_stop.clear()
+        self._last_rx = time.monotonic()
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(self.handshake_timeout)
+        # TCP 保活 + 禁用 Nagle：让系统更快发现断线、减少小帧延迟
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10_000, 3_000))
+        except OSError:
+            pass
         try:
             sock.connect((self.host, self.port))
             self._sock = sock
@@ -192,6 +211,48 @@ class AgentClient:
         sock.settimeout(None)
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name="gpro-agent-reader")
         self._reader.start()
+        if self._heartbeat_interval > 0:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, daemon=True, name="gpro-agent-heartbeat")
+            self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self) -> None:
+        """空闲心跳：仅在无在途业务请求时发 ping，连续失败且无任何接收才判定断线。"""
+        while not self._hb_stop.wait(self._heartbeat_interval):
+            if self._closing or not self.is_authenticated:
+                return
+            with self._state_lock:
+                if self._pending:
+                    continue
+            failures = 0
+            rx_before = self._last_rx
+            while failures < 2 and not self._closing and self.is_authenticated:
+                try:
+                    self.request("ping", timeout=self._heartbeat_timeout)
+                    failures = 0
+                    break
+                except RequestTimeout:
+                    failures += 1
+                    if self._last_rx != rx_before:
+                        break  # 期间收到其它响应，连接仍存活
+                    with self._state_lock:
+                        if self._pending:
+                            break  # 有业务请求在途，交给其自身超时判断
+                except Exception as exc:
+                    if not self._closing:
+                        self.abort(exc)
+                    return
+            if (failures >= 2 and not self._closing and self.is_authenticated
+                    and self._last_rx == rx_before):
+                with self._state_lock:
+                    busy = bool(self._pending)
+                if not busy:
+                    self.abort(ProtocolError("心跳超时：显示器端无响应"))
+                    return
+
+    def abort(self, failure: Optional[Exception] = None) -> None:
+        """主动判定连接不可用：触发 failure_handler 并关闭套接字。"""
+        self._shutdown(failure or ConnectionClosed("连接已中止"))
 
     def _recv_line(self) -> str:
         assert self._sock is not None
@@ -291,6 +352,7 @@ class AgentClient:
         try:
             while not self._closing:
                 frame = self._recv_json()
+                self._last_rx = time.monotonic()
                 kind = frame.get("t")
                 if kind == "res":
                     self._handle_response(frame)
@@ -330,22 +392,25 @@ class AgentClient:
 
     def _shutdown(self, failure: Optional[Exception]) -> None:
         with self._state_lock:
-            if self._closing:
-                return
-            self._closing = True
             was_authenticated = self._authenticated
+            self._closing = True
             self._authenticated = False
             waiters = list(self._pending.values())
             self._pending.clear()
+            sock, self._sock = self._sock, None
+        self._hb_stop.set()
         err = failure or ConnectionClosed("连接已关闭")
         for wait_q in waiters:
             try:
                 wait_q.put_nowait(err)
             except queue.Full:
                 pass
-        sock, self._sock = self._sock, None
         self._recv_buf.clear()
         if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -359,7 +424,10 @@ class AgentClient:
     def close(self) -> None:
         with self._state_lock:
             was_connected = self._authenticated or self._sock is not None
-            self._closing = True
-            self._authenticated = False
         if was_connected:
             self._shutdown(None)
+        else:
+            with self._state_lock:
+                self._closing = True
+                self._authenticated = False
+            self._hb_stop.set()

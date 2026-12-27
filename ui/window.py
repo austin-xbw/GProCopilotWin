@@ -68,6 +68,7 @@ class UiBridge(QObject):
     snapshot_arrived = pyqtSignal(str, object)
     log_arrived = pyqtSignal(str, str)
     status_arrived = pyqtSignal(str)
+    reconnected = pyqtSignal(str)
     hdr_arrived = pyqtSignal(object)
     hdr_busy = pyqtSignal(bool)
 
@@ -387,6 +388,7 @@ class MainWindow(QWidget):
         self.bridge.snapshot_arrived.connect(self.on_snapshot)
         self.bridge.log_arrived.connect(self._append_log)
         self.bridge.status_arrived.connect(self._on_monitor_status)
+        self.bridge.reconnected.connect(self._on_monitor_reconnected)
         self.bridge.hdr_arrived.connect(self._on_windows_hdr_state)
         self.bridge.hdr_busy.connect(self._on_windows_hdr_busy)
         self._cmd_queue: queue.Queue = queue.Queue()
@@ -397,6 +399,8 @@ class MainWindow(QWidget):
         self.manager = DisplayManager(
             on_change=lambda k, s: self.bridge.snapshot_arrived.emit(k, s),
             on_log=lambda lv, m: self.log(lv, m),
+            on_status=lambda m: self.bridge.status_arrived.emit(m),
+            on_reconnected=lambda k: self.bridge.reconnected.emit(k),
         )
         self.automation: Optional[AUTO.AutomationEngine] = AUTO.AutomationEngine(
             self.manager, lambda lv, m: self.log(lv, m))
@@ -701,16 +705,33 @@ class MainWindow(QWidget):
         total = len(self.manager.sessions)
         connected = bool(conn)
         primary = self._primary_device_session()
+        hint_sess = None
+        hint_text = ""
+        if not connected:
+            for s in self.manager.all_sessions():
+                if getattr(s, "hint", ""):
+                    hint_sess = s
+                    hint_text = s.hint
+                    break
         c = self.palette()
-        self.side_status_label.setText(
-            f"已连接 {len(conn)}/{total}" if connected and total > 1
-            else ("已连接" if connected else "未连接"))
+        if connected and total > 1:
+            status_text = f"已连接 {len(conn)}/{total}"
+        elif connected:
+            status_text = "已连接"
+        elif hint_sess is not None and getattr(hint_sess, "hint_short", ""):
+            status_text = f"未连接 · {hint_sess.hint_short}"
+        else:
+            status_text = "未连接"
+        self.side_status_label.setText(status_text)
         self.side_status_label.setStyleSheet(
-            f"color: {c['ok'] if connected else c['muted']};")
-        self._side_status_dot.set_color(c["ok"] if connected else c["muted"])
-        self.side_status_pill.setToolTip(
-            "；".join(f"{s.label} ({s.cred.host})" for s in conn)
-            or "未连接显示器 · 点击打开设置")
+            f"color: {c['ok'] if connected else (c['warn'] if hint_text else c['muted'])};")
+        self._side_status_dot.set_color(
+            c["ok"] if connected else (c["warn"] if hint_text else c["muted"]))
+        tip = ("；".join(f"{s.label} ({s.cred.host})" for s in conn)
+               or "未连接显示器 · 点击打开设置")
+        if hint_text:
+            tip = f"{hint_text}\n{tip}"
+        self.side_status_pill.setToolTip(tip)
         from core import display_mode as DM
         laptop = DM.resolved_display_mode() == "laptop"
         mode_short = "笔记本模式" if laptop else "台式机模式"
@@ -737,6 +758,29 @@ class MainWindow(QWidget):
     def _on_monitor_status(self, msg: str) -> None:
         self._update_status_pill()
         self.log("info", msg)
+
+    @pyqtSlot(str)
+    def _on_monitor_reconnected(self, key: str) -> None:
+        """后台自动重连成功：刷新主窗口引用并补套一次自动化预设。"""
+        primary = self.manager.primary_session()
+        self.cred = primary.cred if primary else None
+        self.client = primary.client if primary else None
+        self.controller = primary.controller if primary else None
+        if primary:
+            self.info_port.setText(str(primary.cred.port))
+        self._update_status_pill()
+        if self._tray:
+            self._tray.set_connected(bool(self.manager.connected_sessions()))
+        self._refresh_device_rows()
+        if hasattr(self, "quick_panel"):
+            self.quick_panel.refresh_icons()
+        if self.automation is not None:
+            def work():
+                try:
+                    self.automation.notify_connected()
+                except Exception as exc:
+                    self.log("warn", f"重连后恢复自动化预设失败：{exc}")
+            threading.Thread(target=work, daemon=True, name="gpro-reconnect-restore").start()
 
     # ── 页面构建 ──────────────────────────────────────────────────────
     def _build_pages(self) -> None:
@@ -1034,6 +1078,11 @@ class MainWindow(QWidget):
         enabled = bool(getattr(state, "enabled", False))
         error = getattr(state, "error", None)
         busy = getattr(self, "_win_hdr_busy", False)
+        sig = (supported, enabled, error, bool(busy),
+               getattr(state, "display_name", ""))
+        if getattr(self, "_last_hdr_ui_sig", None) == sig:
+            return
+        self._last_hdr_ui_sig = sig
         if hasattr(self, "disp_win_hdr"):
             self.disp_win_hdr.set_value(enabled if supported else False)
             self.disp_win_hdr.setEnabled(supported and not busy)
@@ -1060,6 +1109,7 @@ class MainWindow(QWidget):
     @pyqtSlot(bool)
     def _on_windows_hdr_busy(self, busy: bool) -> None:
         self._win_hdr_busy = bool(busy)
+        self._last_hdr_ui_sig = None
         state = getattr(self, "_win_hdr_state", None)
         supported = bool(state and getattr(state, "supported", False))
         enabled = bool(state and getattr(state, "enabled", False))
@@ -1071,6 +1121,10 @@ class MainWindow(QWidget):
             self.quick_panel.set_windows_hdr_state(
                 supported, enabled, getattr(state, "error", None),
                 busy=self._win_hdr_busy)
+        # 切换结束后立即按最新状态重绘（不等下一次周期轮询），
+        # 避免显示页/浮窗停留在「切换中…」
+        if not self._win_hdr_busy and state is not None:
+            self._on_windows_hdr_state(state)
 
     def _on_windows_hdr_toggled(self, checked: bool) -> None:
         if getattr(self, "_win_hdr_busy", False):
@@ -2131,10 +2185,11 @@ class MainWindow(QWidget):
             temps = {0: ("#FFA859", "#FFD3A8"), 1: ("#FFF4E6", "#FFF9F0"),
                      2: ("#B8DBFF", "#E1F0FF")}
             grad = temps.get(self.light_color_temp.value(), ("#FFD2A8", "#FFE8D2"))
-        self.light_preview.setStyleSheet(
-            f"QFrame#Preview {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            f"stop:0 {grad[0]}, stop:1 {grad[1]}); }}"
-        )
+        qss = (f"QFrame#Preview {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+               f"stop:0 {grad[0]}, stop:1 {grad[1]}); }}")
+        if getattr(self, "_light_preview_qss", None) != qss:
+            self._light_preview_qss = qss
+            self.light_preview.setStyleSheet(qss)
 
     def _reset_eq(self) -> None:
         for w in self.aud_eq:
@@ -3145,12 +3200,15 @@ class MainWindow(QWidget):
                 f"{C.field_label(k)}（期望 {C.format_value(k, w)}，实际 {C.format_value(k, c)}）"
                 for k, w, c in items[:4])
             more = f" 等 {len(items)} 项" if len(items) > 4 else ""
-            self.ov_override_label.setText(
-                f"临时手动调整 · 定时任务「{rule.start}–{rule.end} → {rule.profile_name}」："
-                f"{detail}{more}（重启、切换任务或点击右侧按钮后还原）")
-            self.ov_override_bar.setVisible(True)
+            text = (f"临时手动调整 · 定时任务「{rule.start}–{rule.end} → {rule.profile_name}」："
+                    f"{detail}{more}（重启、切换任务或点击右侧按钮后还原）")
+            if self.ov_override_label.text() != text:
+                self.ov_override_label.setText(text)
+            if self.ov_override_bar.isHidden():
+                self.ov_override_bar.setVisible(True)
         else:
-            self.ov_override_bar.setVisible(False)
+            if not self.ov_override_bar.isHidden():
+                self.ov_override_bar.setVisible(False)
 
     def _restore_active_profile(self) -> None:
         if self.automation is None:

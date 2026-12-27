@@ -25,10 +25,12 @@ class MonitorController:
         self.snapshot = Snapshot()
         self.on_change: Optional[Callable[[Snapshot], None]] = None
         self.on_log: Optional[Callable[[str, str], None]] = None
+        self.on_disconnect: Optional[Callable[[Exception], None]] = None
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._subscribed = False
         self._capabilities: dict[str, Any] = {}
+        self._last_notify_sig: Optional[tuple] = None
 
         self.client.set_handlers(
             event_handler=self._on_state_event,
@@ -45,6 +47,12 @@ class MonitorController:
                 pass
 
     def _notify(self) -> None:
+        """快照确有变化时才通知 UI，避免周期回读相同数据导致界面反复刷新。"""
+        with self._lock:
+            sig = tuple(vars(self.snapshot).values())
+        if sig == self._last_notify_sig:
+            return
+        self._last_notify_sig = sig
         if self.on_change:
             try:
                 self.on_change(self.snapshot)
@@ -69,6 +77,11 @@ class MonitorController:
     def _on_failure(self, exc: Exception) -> None:
         self._subscribed = False
         self._log("error", f"与显示器的连接中断：{exc}")
+        if self.on_disconnect:
+            try:
+                self.on_disconnect(exc)
+            except Exception:
+                pass
 
     # ── 基础请求封装 ──────────────────────────────────────────────────
     def _req(self, cmd: str, params: Optional[dict[str, Any]] = None,
@@ -121,7 +134,6 @@ class MonitorController:
                 raw = self.get_settings(C.SCOPE_BY_NAME[scope])
                 with self._lock:
                     self.snapshot.merge_settings(raw)
-                self._notify()
 
                 jni_keys = C.JNI_SCOPE_BY_NAME.get(scope, [])
                 if scope == "game" and self.snapshot.input_source is not None:
@@ -135,7 +147,6 @@ class MonitorController:
                         jni_raw = self.jni_batch_get(jni_keys)
                         with self._lock:
                             self.snapshot.merge_jni(jni_raw, self.snapshot.input_source)
-                        self._notify()
                     except Exception as exc:
                         self._log("warn", f"JNI 回读失败：{exc}")
 
@@ -144,7 +155,6 @@ class MonitorController:
                         sys_raw = self.get_settings(C.SOURCE_SYSTEM_SETTINGS_KEYS, "system")
                         with self._lock:
                             self.snapshot.merge_settings(sys_raw, "system")
-                        self._notify()
                     except Exception:
                         pass
 
@@ -154,7 +164,6 @@ class MonitorController:
                         if isinstance(info.get("isHDR"), bool):
                             with self._lock:
                                 self.snapshot.signal_is_hdr = info["isHDR"]
-                            self._notify()
                     except Exception:
                         pass
 
@@ -168,7 +177,6 @@ class MonitorController:
                                 setattr(self.snapshot, attr, st[key])
                         if isinstance(st.get("lastNonZeroVolume"), int):
                             self.snapshot.last_non_zero_volume = st["lastNonZeroVolume"]
-                    self._notify()
                 except Exception as exc:
                     self._log("warn", f"状态读取失败：{exc}")
 
@@ -179,6 +187,9 @@ class MonitorController:
                 except Exception as exc:
                     self._log("warn", f"音效读取失败：{exc}")
 
+            # 一次刷新内先合并 Settings/JNI/系统/状态，最后统一通知一次，
+            # 避免中间态（Settings 镜像与 JNI 回读不一致）造成界面反复刷新
+            self._notify()
         finally:
             self._refresh_lock.release()
 

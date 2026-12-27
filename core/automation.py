@@ -297,6 +297,10 @@ def conflict_fields(profile: Profile, snapshot: Snapshot) -> list[str]:
 class AutomationEngine:
     """定时任务调度 + HDR 精密控光联动，按 DisplayManager 同步范围执行。"""
 
+    # 偏差回读检查间隔：界面上的手动调整会通过快照回调即时反映到提示条，
+    # 这里只需低频回读设备以发现 OSD/遥控器等外部改动，避免每 3 秒轮询导致界面反复刷新
+    ENFORCE_INTERVAL = 12.0
+
     def __init__(self, manager, on_log: Optional[Callable[[str, str], None]] = None):
         self.manager = manager
         self.on_log = on_log
@@ -307,6 +311,7 @@ class AutomationEngine:
         self._domain_lock = threading.RLock()
         self._bootstrapped = False          # 启动后是否已完成首次规则协调
         self._override_logged: Optional[str] = None
+        self._last_enforce_at = 0.0
 
     def _log(self, level: str, msg: str) -> None:
         if self.on_log:
@@ -352,11 +357,15 @@ class AutomationEngine:
         except Exception as exc:
             self._log("warn", f"时间段规则检查异常：{exc}")
 
-        # 检测与生效任务的偏差：只标记为「临时手动调整」，不自动回弹
-        try:
-            self.enforce_active_rule()
-        except Exception as exc:
-            self._log("warn", f"定时任务偏差检测异常：{exc}")
+        # 检测与生效任务的偏差：只标记为「临时手动调整」，不自动回弹。
+        # 设备回读按 ENFORCE_INTERVAL 节流，避免每 3 秒整组刷新导致界面抖动。
+        now_mono = time.monotonic()
+        if now_mono - self._last_enforce_at >= self.ENFORCE_INTERVAL:
+            self._last_enforce_at = now_mono
+            try:
+                self.enforce_active_rule()
+            except Exception as exc:
+                self._log("warn", f"定时任务偏差检测异常：{exc}")
 
         # HDR / SDR 精密控光联动
         settings = load_settings()
