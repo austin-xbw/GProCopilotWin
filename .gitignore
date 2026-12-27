@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# 打包产物
+build/
+dist/
+
+# 本地临时文件 / 验证截图
+tests/_shots/
+tests/_tmp_*.py
+exe_final.png
+*.log
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

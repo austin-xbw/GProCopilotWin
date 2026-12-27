@@ -1,0 +1,1760 @@
+"""全功能验证：模拟两台显示器 Agent，逐项验证控件、防抖、滚动条、自动化与双屏同步。
+
+运行：python tests/test_full.py
+测试使用临时 APPDATA，不触碰用户真实凭据与配置。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# 在导入任何 core/ui 模块之前隔离用户数据目录
+TMP_HOME = Path(tempfile.mkdtemp(prefix="gpro-test-"))
+os.environ["APPDATA"] = str(TMP_HOME)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from PyQt6.QtWidgets import QApplication
+
+from core import automation as AUTO
+from core.credentials import (AgentCredentials, load_devices, load_settings,
+                              save_settings)
+from core.logging import LOGGER
+from core.session import DisplayManager
+from core.snapshot import Snapshot
+from ui.window import MainWindow
+
+
+class MockReject(Exception):
+    """模拟 Agent 拒绝命令（如 unsupported light mode）。"""
+
+
+class MockAgent:
+    """实现协议 v3 的最小显示器端模拟器，记录收到的全部命令。"""
+
+    def __init__(self):
+        self.device_id = secrets.token_hex(16)
+        self.token = secrets.token_hex(32)
+        self.commands: list[tuple[str, dict]] = []
+        self.lock = threading.Lock()
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(2)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.state = {"volume": 20, "muted": False, "backlight": 80}
+        self.block_source_switch = False
+        self.is_hdr = False
+        self.jni: dict[str, int] = {}
+        self.ignore_jni: set[str] = set()
+        self.sound = {"modeId": 0, "outputDevice": 0, "dapSurround": 3,
+                      "dapDialogueEnhance": 4, "dapBassEnhance": 5,
+                      "eqLevels": [0, 0, 0, 0, 0]}
+        self.settings = {
+            "picture_mode": "10", "picture_preset_scenario": "64",
+            "picture_backlight": "80", "picture_contrast": "50",
+            "picture_brightness": "50", "picture_saturation": "50",
+            "picture_hue": "50", "picture_sharpness": "20",
+            "picture_color_temperature": "2", "picture_local_dimming": "2",
+            "mitv.tvplayer.hdmi.last.source": "29",
+            "tv_picture_advanced_video_color_space": "6",
+            "atmosphere_light_switcher_pm2": "2",
+            "atmosphere_light_illumination": "8",
+        }
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    @property
+    def cred(self) -> AgentCredentials:
+        return AgentCredentials(host="127.0.0.1", device_id=self.device_id,
+                                token=self.token, port=self.port,
+                                device_model="Mock G Pro 27U", alias="测试显示器")
+
+    def _accept_loop(self):
+        while not self.stop.is_set():
+            try:
+                self.srv.settimeout(0.5)
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+
+    def _session(self, conn):
+        conn.settimeout(5)
+        nonce = secrets.token_hex(32)
+
+        def send(obj):
+            conn.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+
+        try:
+            send({"t": "hello", "v": 3, "deviceId": self.device_id,
+                  "nonce": nonce, "caps": {"jniRead": True}})
+            line = b""
+            while b"\n" not in line:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                line += chunk
+            auth = json.loads(line.split(b"\n")[0])
+            expected = hmac.new(bytes.fromhex(self.token), bytes.fromhex(nonce),
+                                hashlib.sha256).hexdigest()
+            assert auth["proof"] == expected
+            send({"t": "auth", "ok": True})
+            buf = b""
+            while not self.stop.is_set():
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, _, buf = buf.partition(b"\n")
+                    req = json.loads(raw)
+                    try:
+                        body = self._handle(req["cmd"], req.get("p") or {})
+                        send({"t": "res", "id": req["id"], "ok": True, "b": body})
+                    except MockReject as exc:
+                        send({"t": "res", "id": req["id"], "ok": False, "error": str(exc)})
+        except (OSError, ValueError, KeyError, AssertionError):
+            pass
+        finally:
+            conn.close()
+
+    def _handle(self, cmd, p):
+        with self.lock:
+            self.commands.append((cmd, dict(p)))
+        if cmd == "setting.getBatch":
+            return {"values": {k: self.settings.get(k, "2") for k in p.get("keys", [])}}
+        if cmd == "setting.set":
+            self.settings[p["key"]] = str(p["value"])
+            return {"ok": True}
+        if cmd == "jni.batchGet":
+            return {"values": {k: str(self.jni.get(k, "2")) for k in p.get("keys", [])}}
+        if cmd == "jni.set":
+            key = p.get("key", "")
+            value = int(p.get("value", 0))
+            # 模拟 Agent JniWriteWhitelist 的真实校验
+            if key == "g_video__vid_hdr_tone_mapping_mode":
+                raise MockReject("jni key not writable")
+            if key == "g_video__clr_temp" and not (0 <= value <= 6):
+                raise MockReject("g_video__clr_temp value out of range")
+            if key not in self.ignore_jni:
+                self.jni[key] = value
+            return {"ok": True}
+        if cmd == "state":
+            return dict(self.state)
+        if cmd == "volume.set":
+            self.state["volume"] = int(p["value"])
+            return dict(self.state)
+        if cmd == "volume.mute":
+            self.state["muted"] = bool(p["muted"])
+            return dict(self.state)
+        if cmd == "backlight.set" or cmd == "backlight.ramp":
+            self.state["backlight"] = int(p["value"])
+            return dict(self.state)
+        if cmd == "soundEffectGet":
+            return {"state": dict(self.sound)}
+        if cmd == "soundEffectSet":
+            for key in ("modeId", "outputDevice", "dapSurround",
+                        "dapDialogueEnhance", "dapBassEnhance"):
+                if key in p:
+                    self.sound[key] = int(p[key])
+            if isinstance(p.get("eqLevels"), list):
+                self.sound["eqLevels"] = [int(v) for v in p["eqLevels"]]
+            return {"state": dict(self.sound)}
+        if cmd == "source.switch":
+            if not self.block_source_switch:
+                self.settings["mitv.tvplayer.hdmi.last.source"] = str(p["input"])
+            return {"input": p["input"], "started": True}
+        if cmd == "light.set":
+            # 与 GProCopilotAgent ColorfulLedSpec.resolve 完全一致的校验
+            valid_modes = {"off", "ambient", "cycle", "lighting", "solid"}
+            if p.get("mode") not in valid_modes:
+                raise MockReject("unsupported light mode")
+            for key, low, high in (("illumination", 0, 14), ("colorTemp", 0, 2),
+                                   ("colorValue", 0, 4)):
+                if key in p and not isinstance(p[key], int):
+                    raise MockReject(f"invalid {key}")
+            self.settings["atmosphere_light_switcher_pm2"] = str(
+                {"off": 4, "lighting": 0, "solid": 2, "ambient": 1, "cycle": 3}[p["mode"]]
+            )
+            for key, skey in (("illumination", "atmosphere_light_illumination"),
+                              ("colorTemp", "atmosphere_light_color_temp"),
+                              ("colorValue", "atmosphere_light_color_value")):
+                if key in p:
+                    self.settings[skey] = str(p[key])
+            return {"mode": p["mode"], "ok": True}
+        if cmd == "video.info":
+            return {"isHDR": bool(self.is_hdr)}
+        return {"ok": True}
+
+    def count(self, cmd: str) -> int:
+        with self.lock:
+            return sum(1 for c, _ in self.commands if c == cmd)
+
+    def last(self, cmd: str) -> dict | None:
+        with self.lock:
+            for c, p in reversed(self.commands):
+                if c == cmd:
+                    return p
+        return None
+
+    def clear(self):
+        with self.lock:
+            self.commands.clear()
+
+    def close(self):
+        self.stop.set()
+        self.srv.close()
+
+
+def pump(app, seconds: float = 0.4):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.02)
+
+
+def test_coalesced_frames() -> None:
+    """验证 TCP 粘包：一行内合并 res + ev 或 auth + ev 都能正确解析。"""
+    import hashlib, hmac
+    from core.protocol import AgentClient
+
+    did, tok = secrets.token_hex(16), secrets.token_hex(32)
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    events = []
+
+    def serve():
+        conn, _ = srv.accept()
+        nonce = secrets.token_hex(32)
+        conn.sendall((json.dumps({"t": "hello", "v": 3, "deviceId": did,
+                                  "nonce": nonce, "caps": {}}) + "\n").encode())
+        line = b""
+        while b"\n" not in line:
+            line += conn.recv(4096)
+        auth = json.loads(line.split(b"\n")[0])
+        assert auth["proof"] == hmac.new(bytes.fromhex(tok), bytes.fromhex(nonce),
+                                         hashlib.sha256).hexdigest()
+        ev1 = {"t": "ev", "ev": "state", "b": {"seq": 1, "ts": 1, "source": "osd",
+                                               "values": {"volume": 41}}}
+        # auth 响应与事件帧粘在同一个 TCP 包
+        conn.sendall((json.dumps({"t": "auth", "ok": True}) + "\n"
+                      + json.dumps(ev1) + "\n").encode())
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            req = json.loads(chunk.split(b"\n")[0])
+            ev2 = {"t": "ev", "ev": "state", "b": {"seq": 2, "ts": 2, "source": "osd",
+                                                   "values": {"backlight": 88}}}
+            # res 与事件帧粘在同一个 TCP 包
+            conn.sendall((json.dumps({"t": "res", "id": req["id"], "ok": True,
+                                      "b": {"pong": 1}}) + "\n"
+                          + json.dumps(ev2) + "\n").encode())
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    cli = AgentClient("127.0.0.1", did, tok, port=port)
+    cli.set_handlers(event_handler=events.append)
+    cli.connect()
+    res = cli.request("ping")
+    time.sleep(0.2)
+    cli.close()
+    srv.close()
+    assert res.body.get("pong") == 1, "粘包下请求响应丢失"
+    assert len(events) == 2, f"粘包下事件丢失: {len(events)}"
+    assert events[0].volume == 41 and events[1].backlight == 88, "粘包下事件解析错误"
+
+
+def main():
+    app = QApplication([])
+    a, b = MockAgent(), MockAgent()
+    errors: list[str] = []
+
+    def check(cond, msg):
+        if not cond:
+            errors.append(msg)
+            print("  [FAIL]", msg)
+        else:
+            print("  [OK]", msg)
+
+    print("\n=== 1. 凭据持久化与双显示器会话 ===")
+    mgr = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None)
+    mgr.add_device(a.cred)
+    mgr.add_device(b.cred)
+    check(len(load_devices()) == 2, "两台显示器凭据 DPAPI 加密持久化")
+    check(mgr.connect_all() == {a.device_id: True, b.device_id: True}, "两台显示器同时连接成功")
+    check(len(mgr.connected_sessions()) == 2, "在线会话数为 2")
+
+    print("\n=== 2. 同步开关与广播范围 ===")
+    primary_key = mgr.primary_id
+    other_key = next(k for k in mgr.sessions if k != primary_key)
+    mgr.set_sync(False)
+    mgr.broadcast(lambda c: c.set_backlight(66))
+    ok_a = a.count("backlight.set")
+    ok_b = b.count("backlight.set")
+    check((ok_a, ok_b) == ((1, 0) if primary_key == a.device_id else (0, 1)),
+          f"同步关闭时仅主显示器收到命令 (a={ok_a}, b={ok_b})")
+    mgr.set_sync(True)
+    mgr.broadcast(lambda c: c.set_backlight(72))
+    check(a.count("backlight.set") == ok_a + 1 and b.count("backlight.set") == ok_b + 1,
+          "同步开启时两台显示器都收到命令")
+
+    print("\n=== 3. 主窗口构建、页面切换与滚动条 ===")
+    # 避免 MainWindow 构造时重复连接两台模拟器：先清空临时凭据，随后注入同一 manager
+    from core.credentials import clear_credentials
+    clear_credentials()
+    win = MainWindow()
+    win.resize(1060, 700)
+    win.show()
+    pump(app, 0.2)
+    win.manager.close_all()
+    win.manager = mgr
+    win.automation.manager = mgr
+    win._update_status_pill()
+    win._refresh_device_rows()
+    a.clear(); b.clear()
+
+    for key in win.nav_buttons:
+        win.switch_page(key)
+        pump(app, 0.05)
+        area = win._pages[key]
+        sb = area.verticalScrollBar()
+        ok = (sb.maximum() == 0) or sb.isVisible()
+        check(ok, f"页面 {key} 滚动条状态正常 (max={sb.maximum()}, visible={sb.isVisible()})")
+    win.switch_page("settings")
+    pump(app, 0.1)
+    check(win._pages["settings"].verticalScrollBar().maximum() > 0,
+          f"设置页在小窗口下可滚动 (max={win._pages['settings'].verticalScrollBar().maximum()})")
+
+    print("\n=== 4. 滑块防抖、双屏生效与写入保护 ===")
+    win.switch_page("overview")
+    pump(app, 0.1)
+    a.clear(); b.clear()
+    for v in (91, 88, 84, 78):
+        win.ov_backlight.slider.setValue(v)
+        app.processEvents()
+    pump(app, 0.6)
+    check(a.count("backlight.set") == 1 and b.count("backlight.set") == 1,
+          "连续拖动背光合并为 1 次命令并同步到 2 台")
+    check(a.last("backlight.set") == {"value": 78}, "背光最终值正确 (78)")
+
+    # 模拟写入保护期内旧快照推送
+    win.on_snapshot(a.device_id, Snapshot(backlight=10, volume=10))
+    check(win.ov_backlight.slider.value() == 78, "保护期内旧快照不会把滑块回弹")
+
+    for v in (28, 31, 35):
+        win.ov_volume.slider.setValue(v)
+        app.processEvents()
+    pump(app, 0.6)
+    check(a.count("volume.set") == 1 and b.count("volume.set") == 1,
+          "音量拖动防抖并同步到 2 台")
+    check(a.state["volume"] == 35 and win.ov_volume.slider.value() == 35,
+          "音量真机状态与滑块一致 (35)")
+
+    print("\n=== 5. 全控件命令映射（双屏同步） ===")
+    a.clear(); b.clear()
+    # 概览
+    win.ov_mute.check.setChecked(True)
+    win.ov_contrast.slider.setValue(60)
+    win.ov_sharpness.slider.setValue(33)
+    win.ov_sdr_modes.buttons[2].click()
+    win.ov_color_temp.combo.setCurrentIndex(1)
+    win.ov_source.buttons[30].click()
+    # 显示
+    win.disp_black_level.slider.setValue(44)
+    win.disp_saturation.slider.setValue(55)
+    win.disp_hue.slider.setValue(48)
+    win.disp_local_dimming.combo.setCurrentIndex(1)
+    win.disp_color_temp.combo.setCurrentIndex(2)
+    win.disp_gamma_offset.combo.setCurrentIndex(1)
+    win.disp_usbc_type.combo.setCurrentIndex(1)
+    # 声音
+    win.aud_output.combo.setCurrentIndex(1)
+    win.aud_mode.combo.setCurrentIndex(1)
+    win.aud_surround.slider.setValue(6)
+    win.aud_eq[0].slider.setValue(3)
+    win.btn_reset_eq.click()
+    # 游戏
+    win.game_crosshair.set_value(2)
+    win.game_crosshair.combo.setCurrentIndex(
+        win.game_crosshair.combo.findData(2))
+    win.game_fps.combo.setCurrentIndex(1)
+    # 氛围灯
+    win.light_illumination.slider.setValue(11)
+    win.light_color.combo.setCurrentIndex(2)
+    pump(app, 2.5)  # 含信号源回读确认（约 0.8s）
+    must_have = ["volume.mute", "setting.set", "source.switch", "jni.set",
+                 "soundEffectSet", "light.set", "usbCSet"]
+    for cmd in must_have:
+        check(a.count(cmd) > 0 and b.count(cmd) > 0, f"命令 {cmd} 已同步下发到 2 台")
+
+    print("\n=== 6. 自动化：预设 CRUD、应用与定时任务 ===")
+    snap = Snapshot(picture_mode=2, backlight=77, volume=31, local_dimming=2,
+                    color_temp=2, contrast=55, light_mode=2, light_illumination=9,
+                    sound_mode=0, audio_output_device=0)
+    primary = mgr.primary_session()
+    primary.controller.snapshot = snap
+    win.profile_name.setText("夜间观影")
+    win._save_current_profile()
+    profiles = AUTO.load_profiles()
+    check(len(profiles) == 1 and profiles[0].name == "夜间观影", "保存当前状态为预设")
+    check(profiles[0].values.get("backlight") == 77, "预设捕获背光参数")
+
+    a.clear(); b.clear()
+    win._apply_profile_now(profiles[0])
+    pump(app, 0.6)
+    check(a.count("backlight.set") > 0 and b.count("backlight.set") > 0,
+          "应用预设同步到 2 台显示器")
+
+    # 定时任务（直接写入验证调度器）
+    now = time.localtime()
+    hhmm = f"{now.tm_hour:02d}:{now.tm_min:02d}"
+    p = AUTO.load_profiles()[0]
+    p.schedule = hhmm
+    p.enabled = True
+    AUTO.save_profiles([p])
+    win._refresh_profile_list()
+    check(win.task_list.count() == 1, "定时任务列表正确显示")
+    mgr.automation_fired = None
+
+    class CaptureLog:
+        msgs = []
+        def __call__(self, lv, m):
+            self.msgs.append(m)
+            if "定时任务触发" in m:
+                mgr.automation_fired = True
+    win.automation.on_log = CaptureLog()
+    win.automation._tick()
+    pump(app, 0.6)
+    check(getattr(mgr, "automation_fired", False) is True, "定时任务在设定时间触发")
+
+    # 删除定时任务与预设
+    p = AUTO.load_profiles()[0]
+    p.schedule = None
+    AUTO.save_profiles([p])
+    win._refresh_profile_list()
+    check(win.task_list.count() == 0, "删除定时任务")
+
+    print("\n=== 7. 持久化日志 ===")
+    log_files = list((TMP_HOME / "GProCopilotWin" / "logs").glob("GProCopilotWin-*.log"))
+    check(bool(log_files) and "启动" in log_files[0].read_text(encoding="utf-8"),
+          f"磁盘日志已生成 ({log_files[0].name if log_files else '无'})")
+
+    print("\n=== 8. 氛围灯模式映射与整套参数下发 ===")
+    ctrl = mgr.primary_session().controller
+    target = a if ctrl.client.device_id == a.device_id else b
+    a.clear(); b.clear()
+    expected_modes = {4: "off", 0: "lighting", 2: "solid", 1: "ambient", 3: "cycle"}
+    for ui_mode, proto in expected_modes.items():
+        ctrl.set_light(mode=ui_mode)
+        sent = target.last("light.set")
+        check(sent and sent.get("mode") == proto,
+              f"UI 模式 {ui_mode} → Agent 协议名 {proto}")
+        check(all(k in sent for k in ("illumination", "colorTemp", "colorValue")),
+              f"模式 {ui_mode} 下发整套参数（不重置亮度/颜色）")
+    with ctrl._lock:
+        ctrl.snapshot.light_mode = 2
+        ctrl.snapshot.light_illumination = 8
+        ctrl.snapshot.light_color_temp = 1
+        ctrl.snapshot.light_color_value = 3
+    target.clear()
+    ctrl.set_light(illumination=11)
+    sent = target.last("light.set")
+    check(sent == {"mode": "solid", "illumination": 11, "colorTemp": 1, "colorValue": 3},
+          "仅改亮度时保留当前模式与颜色（Agent 不会被默认值重置）")
+    try:
+        ctrl.set_light(mode=99)
+        check(False, "非法模式应被拒绝")
+    except ValueError:
+        check(True, "非法模式在客户端即被拒绝")
+
+    print("\n=== 9. TCP 粘包（响应 + 事件同帧） ===")
+    try:
+        test_coalesced_frames()
+        check(True, "auth/res 与 ev 粘包下全部正确解析")
+    except Exception as exc:
+        check(False, f"粘包测试失败：{exc}")
+
+    print("\n=== 10. 氛围灯置灰 / 时间段规则 / 推荐配置 / 出厂还原 / 显示模式与浮窗 ===")
+    for m, expect in ((4, (False, False, False)), (0, (True, True, False)),
+                      (2, (True, False, True)), (1, (False, False, False)),
+                      (3, (False, False, False))):
+        win.light_mode.set_value(m)
+        win._update_light_controls()
+        got = (win.light_illumination.isEnabled(),
+               win.light_color_temp.isEnabled(), win.light_color.isEnabled())
+        check(got == expect, f"氛围灯模式 {m} 不可用控件已置灰")
+
+    r1 = AUTO.ScheduleRule(id="r1", profile_name="白天办公", start="08:00", end="19:00")
+    r2 = AUTO.ScheduleRule(id="r2", profile_name="夜间观影", start="19:00", end="23:30")
+    check(AUTO.active_rule([r1, r2], 8 * 60) == r1, "时间段 08:00 命中日间规则")
+    check(AUTO.active_rule([r1, r2], 19 * 60) == r2, "时间段 19:00 命中夜间规则")
+    check(AUTO.active_rule([r1, r2], 23 * 60 + 30) is None, "时间段结束点自动释放")
+    rn = AUTO.ScheduleRule(id="rn", profile_name="深夜", start="23:00", end="02:00")
+    check(AUTO.active_rule([rn], 1 * 60) == rn, "跨午夜时间段正确命中")
+
+    from core import catalog as C
+    from core.pipeline import MonitorController
+    ctrl = mgr.primary_session().controller
+    target = a if ctrl.client.device_id == a.device_id else b
+    a.clear(); b.clear()
+    ctrl.apply_recommended(C.RECOMMENDED_CONFIGS[2])
+    cmds = [c for c, _ in target.commands]
+    check("backlight.set" in cmds and "light.set" in cmds and "jni.set" in cmds,
+          "一键推荐配置下发画面/控光/氛围灯")
+    a.clear(); b.clear()
+    ctrl.snapshot.signal_is_hdr = True
+    ctrl.apply_recommended(C.RECOMMENDED_CONFIGS[2])
+    hdr_mode = [p.get("value") for c, p in target.commands
+                if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+    check(hdr_mode == [C.PICTURE_MODE_TO_MTK[15]],
+          "HDR 信号下推荐配置自动映射到对应 HDR 画面模式")
+    ctrl.snapshot.signal_is_hdr = False
+    a.clear(); b.clear()
+    ctrl.reset_factory()
+    reset_ok = any(
+        c == "jni.set" and p.get("key") == "g_fusion_picture__pic_reset_def_bypicmode"
+        and p.get("value") == 0 and p.get("upd") == 3
+        for c, p in target.commands
+    )
+    check(reset_ok, "一键还原调用显示器出厂默认 JNI 键")
+
+    from core import display_mode as DM
+    win.set_display_mode.set_value("laptop")
+    win._on_display_mode_changed("laptop")
+    pump(app, 0.1)
+    check(not win.quick_panel.follow_btn.isHidden()
+          and not win.quick_panel.builtin_bright.isHidden(),
+          "笔记本模式浮窗显示跟随/独立与内建屏亮度")
+    win.set_display_mode.set_value("desktop")
+    win._on_display_mode_changed("desktop")
+    pump(app, 0.1)
+    check(win.quick_panel.follow_btn.isHidden()
+          and win.quick_panel.builtin_bright.isHidden(),
+          "台式机模式浮窗隐藏笔记本专属控件")
+
+    orig_adb = MonitorController._switch_source_via_adb
+    adb_calls = []
+    def fake_adb(host, source):
+        adb_calls.append((host, source))
+        target.settings["mitv.tvplayer.hdmi.last.source"] = str(source)
+    MonitorController._switch_source_via_adb = staticmethod(fake_adb)
+    target.block_source_switch = True
+    target.settings["mitv.tvplayer.hdmi.last.source"] = "29"
+    try:
+        ctrl.switch_source(30)
+        check(adb_calls == [(ctrl.client.host, 30)], "Agent 切源未生效时自动降级 ADB 真实切源")
+    finally:
+        MonitorController._switch_source_via_adb = orig_adb
+        target.block_source_switch = False
+
+    print("\n=== 11. 自动化崩溃修复 / 删除按钮 / AI 推荐设置 ===")
+    from PyQt6.QtCore import QTimer, QTime
+    from PyQt6.QtWidgets import QPushButton as _QPushButton
+
+    def _walk_buttons(lay):
+        out = []
+        for i in range(lay.count()):
+            it = lay.itemAt(i)
+            if it is None:
+                continue
+            w = it.widget()
+            if isinstance(w, _QPushButton):
+                out.append(w)
+            if w is not None and w.layout() is not None:
+                out += _walk_buttons(w.layout())
+            elif it.layout() is not None:
+                out += _walk_buttons(it.layout())
+        return out
+
+    # 一键推荐设置已迁到「显示」页，自动化页不再有推荐配置卡
+    check(not hasattr(win, "recommend_row"), "自动化页已移除推荐配置卡")
+    check(hasattr(win, "ai_scene_input") and hasattr(win, "btn_ai_generate")
+          and hasattr(win, "ai_result"), "显示页包含 AI 推荐设置控件")
+    check(win.btn_reset_factory.parent() is not None, "还原出厂设置按钮已挂在显示页")
+
+    # 场景预设详情区的删除按钮（列表行只负责选中，操作按钮在右侧详情）
+    AUTO.save_profiles([AUTO.Profile(name="夜间观影", values={"backlight": 60})])
+    AUTO.save_rules([])
+    win._selected_profile_name = None
+    win._refresh_profile_list()
+    pump(app, 0.1)
+    prof_btns = _walk_buttons(win.profile_detail_layout)
+    del_prof_btn = next((b for b in prof_btns if b.text() == "删除"
+                         and b.objectName() == "DangerLink"), None)
+    check(del_prof_btn is not None, "场景预设详情区有明确的「删除」按钮")
+
+    # 真实按钮点击「+ 新增任务」不再崩溃
+    # （clicked 会把 checked=False 传给 _add_scheduled_task，此前被当成待编辑规则）
+    def _accept_task_dialog():
+        dlg = app.activeModalWidget()
+        if dlg is not None and hasattr(dlg, "btn_ok"):
+            dlg.ed_start.setTime(QTime(20, 0))
+            dlg.ed_end.setTime(QTime(22, 0))
+            dlg.btn_ok.click()
+
+    QTimer.singleShot(300, _accept_task_dialog)
+    win.btn_add_task.click()
+    pump(app, 0.3)
+    rules = AUTO.load_rules()
+    check(len(rules) == 1 and rules[0].start == "20:00" and rules[0].end == "22:00",
+          "点击「+ 新增任务」正常创建时间段规则（不崩溃）")
+
+    task_del = next((b for b in _walk_buttons(win.task_list)
+                     if b.text() == "删除" and b.objectName() == "DangerLink"), None)
+    check(task_del is not None, "定时任务行有明确的「删除」按钮")
+
+    def _accept_confirm():
+        dlg = app.activeModalWidget()
+        if dlg is not None and hasattr(dlg, "btn_ok"):
+            dlg.btn_ok.click()
+
+    if task_del is not None:
+        QTimer.singleShot(250, _accept_confirm)
+        task_del.click()
+        pump(app, 0.3)
+        check(len(AUTO.load_rules()) == 0, "点击「删除」经确认后移除定时任务")
+
+    # 删除预设同样需要确认（按钮位于详情区）
+    del_prof_btn = next((b for b in _walk_buttons(win.profile_detail_layout)
+                         if b.text() == "删除" and b.objectName() == "DangerLink"), None)
+    if del_prof_btn is not None:
+        QTimer.singleShot(250, _accept_confirm)
+        del_prof_btn.click()
+        pump(app, 0.3)
+        check(len(AUTO.load_profiles()) == 0, "点击「删除」经确认后移除场景预设")
+
+    # AI 推荐：场景 → 配置 → 一键套用（含 HDR 信号域自适应）
+    # 本节验证旧行为（自动切域不可用）：显式关闭 Windows HDR 自动切换能力，
+    # 避免测试机真实桌面环境支持 HDR 切换时走「自动切域」分支。
+    from core import windows_hdr as WH
+    win._win_hdr_state = WH.WindowsHdrState(supported=False, error="测试：关闭自动切域")
+    win.switch_page("picture")
+    pump(app, 0.1)
+    ctrl.snapshot.signal_is_hdr = False
+    win.ai_scene_input.setText("晚上关灯看电影")
+    win._generate_ai_recommendation()
+    pump(app, 0.1)
+    rec = win._ai_reco
+    check(rec is not None and rec.scene == "夜晚观影"
+          and rec.values.get("picture_mode") == 3
+          and rec.values.get("backlight") == 35,
+          "AI 推荐：夜晚观影生成 SDR 电影模式配置")
+    check(not win.ai_result.isHidden() and win.ai_result_grid.count() >= 4,
+          "AI 推荐结果区显示参数卡片")
+
+    ctrl.snapshot.signal_is_hdr = True
+    win._generate_ai_recommendation("晚上关灯看电影")
+    check(win._ai_reco.values.get("picture_mode") == 17,
+          "HDR 信号下 AI 推荐自动落到 HDR 电影模式")
+    a.clear(); b.clear()
+    win._apply_ai_recommendation()
+    pump(app, 0.6)
+    modes = [p.get("value") for c, p in target.commands
+             if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+    check(modes == [C.PICTURE_MODE_TO_MTK[17]], "AI 推荐一键套用下发 HDR 电影模式")
+    ctrl.snapshot.signal_is_hdr = False
+
+    # HDR 色调映射：只写 Settings（Agent 白名单不接受该 JNI 写）
+    a.clear(); b.clear()
+    ctrl.set_hdr_tone_mapping(2)
+    jni_hdr = [p for c, p in target.commands
+               if c == "jni.set" and p.get("key") == "g_video__vid_hdr_tone_mapping_mode"]
+    set_hdr = [p for c, p in target.commands
+               if c == "setting.set" and p.get("key") == "settings_display_hdr_color_tone"]
+    check(not jni_hdr and len(set_hdr) == 1 and str(set_hdr[0].get("value")) == "2",
+          "HDR 色调映射只写 Settings，不再触发 jni key not writable")
+
+    # 色温越界自动收敛到 0..6
+    a.clear(); b.clear()
+    ctrl.set_color_temp(9)
+    clr = [p.get("value") for c, p in target.commands
+           if c == "jni.set" and p.get("key") == "g_video__clr_temp"]
+    check(bool(clr) and all(0 <= int(v) <= 6 for v in clr),
+          "色温越界值自动收敛到 Agent 允许范围")
+
+    # 写入顺序（参考 Mimonitor_Toolbox）：VRR 先于画面模式、参数最后
+    ctrl.snapshot.input_source = C.INPUT_DP
+    ctrl.snapshot.mode_320hz = False
+    ctrl.snapshot.freesync = False
+    a.clear(); b.clear()
+    ctrl.apply_recommended({"name": "顺序测试", "values": {
+        "picture_mode": 4, "mode_320hz": True, "freesync": True, "backlight": 70}})
+    jni_keys = [p.get("key") for c, p in target.commands if c == "jni.set"]
+    pm_idx = jni_keys.index("g_video__picture_mode") if "g_video__picture_mode" in jni_keys else -1
+    vrr_idx = next((i for i, k in enumerate(jni_keys)
+                    if k in ("g_video__dp_adaptive_sync", "g_video__freesync_switch",
+                             "g_fusion_picture__dp_edid_version",
+                             "g_fusion_picture__hdmi_edid_version")), -1)
+    check(vrr_idx >= 0 and pm_idx > vrr_idx,
+          "推荐配置写入顺序：VRR 先于画面模式，再写其它参数")
+
+    print("\n=== 12. 定时任务轮询还原 / 排序与时间冲突 / 信号域拦截 / 时间线 ===")
+    from PyQt6.QtWidgets import QLabel, QMessageBox as _QMB
+    from ui.window import TaskDialog as _TaskDialog
+
+    # 自动化轮询单独手动驱动，避免后台线程与断言竞争
+    win.automation.stop()
+    time.sleep(0.15)
+
+    unsorted = [
+        AUTO.ScheduleRule(id="r_night", profile_name="夜晚观影", start="19:00", end="23:00"),
+        AUTO.ScheduleRule(id="r_day", profile_name="白天办公", start="08:00", end="19:00"),
+        AUTO.ScheduleRule(id="r_game", profile_name="游戏", start="00:00", end="02:00"),
+    ]
+    AUTO.save_rules(unsorted)
+    loaded = AUTO.load_rules()
+    check([r.start for r in loaded] == ["00:00", "08:00", "19:00"],
+          "定时任务保存/加载自动按开始时间排序")
+
+    overlap = AUTO.find_conflict(
+        AUTO.ScheduleRule(id="x", profile_name="X", start="18:00", end="23:00"), loaded)
+    check(overlap is not None and overlap.id == "r_day",
+          "新增 18:00–23:00 与 08:00–19:00 重叠被识别为冲突")
+    no_overlap = AUTO.find_conflict(
+        AUTO.ScheduleRule(id="y", profile_name="Y", start="02:00", end="08:00"), loaded)
+    check(no_overlap is None, "不重叠的时间段允许保存")
+    check(AUTO.rules_overlap(
+        AUTO.ScheduleRule(id="m1", profile_name="", start="22:00", end="02:00"),
+        AUTO.ScheduleRule(id="m2", profile_name="", start="01:00", end="03:00")),
+        "跨午夜重叠时间段可正确检测")
+    check(AUTO.conflict_ids(loaded) == set(),
+          "首尾相接（08–19 / 19–23）不算冲突")
+    conflict_loaded = loaded + [AUTO.ScheduleRule(
+        id="r_over", profile_name="重叠", start="18:00", end="23:00")]
+    check("r_day" in AUTO.conflict_ids(conflict_loaded)
+          and "r_over" in AUTO.conflict_ids(conflict_loaded),
+          "冲突规则可被界面标记（r_day / r_over）")
+
+    prof_sdr = AUTO.Profile(name="SDR 办公", values={"picture_mode": 2})
+    prof_hdr = AUTO.Profile(name="HDR 电影", values={"picture_mode": 17})
+    AUTO.save_profiles([prof_sdr, prof_hdr])
+
+    warnings_seen = []
+    orig_warn = _QMB.warning
+    _QMB.warning = staticmethod(lambda *a, **k: warnings_seen.append(a))
+    try:
+        dlg = _TaskDialog([prof_sdr], None, win, existing_rules=loaded,
+                          signal_is_hdr=False)
+        dlg.ed_profile.setCurrentIndex(0)
+        dlg.ed_start.setTime(QTime(18, 30))
+        dlg.ed_end.setTime(QTime(20, 0))
+        ok_conflict = dlg.validate()
+        check(ok_conflict is False and bool(warnings_seen),
+              "定时任务弹窗拒绝重叠时间段保存")
+
+        dlg2 = _TaskDialog([prof_hdr], None, win, existing_rules=[],
+                           signal_is_hdr=False)
+        warnings_seen.clear()
+        ok_domain = dlg2.validate()
+        check(ok_domain is False and any("信号" in str(w[1]) for w in warnings_seen),
+              "定时任务弹窗拒绝与当前信号域不匹配的预设")
+        dlg.deleteLater(); dlg2.deleteLater()
+    finally:
+        _QMB.warning = orig_warn
+
+    ctrl.snapshot.signal_is_hdr = False
+    check(AUTO.profile_domain_mismatch(prof_hdr, False) is not None
+          and AUTO.profile_domain_mismatch(prof_sdr, False) is None,
+          "预设信号域兼容性判定正确")
+
+    win._win_hdr_state = WH.WindowsHdrState(supported=False, error="测试：关闭自动切域")
+    win.switch_page("picture")
+    win._ai_reco = "stale"
+    win.ai_scene_input.setText("HDR 电影")
+    win._generate_ai_recommendation()
+    pump(app, 0.1)
+    check(win._ai_reco is None and win.ai_result.isHidden(),
+          "SDR 信号下请求 HDR 场景：弹窗提示且不生成推荐/预设")
+
+    target.clear()
+    win._apply_profile_now(prof_hdr)
+    pump(app, 0.2)
+    check(target.count("jni.set") == 0, "与当前信号不匹配的预设无法应用")
+
+    win.switch_page("automation")
+    win._refresh_profile_list()
+    pump(app, 0.1)
+    check(len(win.auto_timeline_widget.rules) == 3,
+          "时间线组件包含全部 3 条启用任务（不再只显示 2 条）")
+    check(win.auto_rule_grid.count() == 3,
+          "时间线卡片区展示全部 3 条任务")
+    card_text = " ".join(lb.text() for lb in win.auto_timeline.findChildren(QLabel))
+    check("00:00 – 02:00" in card_text and "08:00 – 19:00" in card_text
+          and "19:00 – 23:00" in card_text,
+          "时间线卡片写明完整起止时间")
+    check("白天办公" in card_text, "时间线卡片包含预设名")
+    check(not hasattr(win.auto_timeline_widget, "legend_texts"),
+          "时间线内不再绘制内嵌标签，任务信息回到下方独立卡片")
+    check(win.auto_timeline_widget.height() == 54,
+          "时间线按泳道紧凑收缩高度（单泳道 54px，条下仅留 6px 空白）")
+
+    now_dt = time.localtime()
+    now_m = now_dt.tm_hour * 60 + now_dt.tm_min
+    def _fmt(m):
+        m %= 1440
+        return f"{m // 60:02d}:{m % 60:02d}"
+    prof_poll = AUTO.Profile(name="轮询还原", values={
+        "picture_mode": 2, "backlight": 70, "contrast": 60, "color_temp": 1})
+    AUTO.save_profiles([prof_sdr, prof_hdr, prof_poll])
+    AUTO.save_rules([AUTO.ScheduleRule(
+        id="poll", profile_name="轮询还原",
+        start=_fmt(now_m - 60), end=_fmt(now_m + 60), enabled=True)])
+    ctrl.snapshot.is_desktop_source = False
+    ctrl.snapshot.input_source = C.INPUT_DP
+    target.clear()
+    CaptureLog.msgs.clear()
+    win.automation.enforce_active_rule()
+    pump(app, 0.3)
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(not backs, "时段内手动调整不再 3 秒自动回弹（保持一次性临时调整）")
+    check(any("临时手动调整" in m for m in CaptureLog.msgs),
+          "轮询检测到偏差并记录为临时手动调整")
+    win._restore_active_profile()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        pump(app, 0.15)
+        if any(c == "backlight.set" for c, _ in target.commands):
+            break
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(bool(backs) and backs[-1] == 70,
+          f"点击恢复后按生效任务还原背光 (sent={backs}, logs={CaptureLog.msgs[-4:]})")
+    check(any("正在还原为定时任务预设" in m or "重新套用" in m for m in CaptureLog.msgs),
+          "恢复动作写入日志")
+
+    AUTO.save_rules([])
+    AUTO.save_profiles([])
+    win.automation.reconcile_rules()
+    win._refresh_profile_list()
+    for w in app.topLevelWidgets():
+        if isinstance(w, _QMB):
+            w.close()
+
+    print("\n=== 13. Windows HDR 开关 / 场景建议 / AI 与定时任务联动 / 回读校验 ===")
+    import ctypes as _ct
+    from core import windows_hdr as WH
+    from core.recommend import recommend as _recommend
+
+    # 13.1 结构尺寸与目标选择（只读逻辑，不调用真实系统开关）
+    check(_ct.sizeof(WH._PathInfo) == 72
+          and _ct.sizeof(WH._TargetDeviceName) == 420
+          and _ct.sizeof(WH._ColorInfoV2) == 36
+          and _ct.sizeof(WH._SetHdrState) == 24,
+          "DisplayConfig 结构体尺寸与 Windows SDK / 参考实现一致")
+
+    def _mk_target(name, path, tech, hdr_sup, hdr_on, avail=True):
+        return WH._DisplayTarget(
+            name=name, device_path=path, manufacturer=0x1E93, product=0x27A1,
+            connector=1, technology=tech, adapter_low=1, adapter_high=0,
+            target_id=2, hdr_supported=hdr_sup, hdr_enabled=hdr_on,
+            active_color_mode=1 if hdr_on else 0, limited_by_policy=False,
+            available=avail)
+
+    fake_targets = [
+        _mk_target("MuMu Virtual Display", r"\\?\DISPLAY#VDD#virtual", 0x80000000, True, False),
+        _mk_target("Mi Monitor", r"\\?\DISPLAY#XMI27A1#DP", 10, True, False),
+    ]
+    _orig_user32 = WH._user32
+    _orig_enum = WH._enumerate_targets
+
+    class _FakeUser32:
+        def __init__(self, tgt, ret=0, apply=True):
+            self.tgt = tgt
+            self.ret = ret
+            self.apply = apply
+            self.calls = 0
+
+        def DisplayConfigSetDeviceInfo(self, ptr):
+            self.calls += 1
+            pkt = _ct.cast(ptr, _ct.POINTER(WH._SetHdrState)).contents
+            if self.ret == 0 and self.apply:
+                self.tgt.hdr_enabled = bool(pkt.enable)
+            return self.ret
+
+    fake32 = _FakeUser32(fake_targets[1])
+    WH._user32 = fake32
+    WH._enumerate_targets = lambda: list(fake_targets)
+    try:
+        st = WH.query()
+        check(st.supported and not st.enabled and st.display_name == "Mi Monitor",
+              "Windows HDR 查询：选中物理 Mi Monitor，忽略虚拟显示器")
+        st2 = WH.set_enabled(True, wait=True, timeout=0.5)
+        check(fake32.calls == 1 and st2.enabled and fake_targets[1].hdr_enabled,
+              "Windows HDR 写入后回读一致（开启）")
+        st3 = WH.set_enabled(True, wait=True, timeout=0.5)
+        check(fake32.calls == 1 and st3.enabled,
+              "Windows HDR 状态已一致时不重复写入")
+        st4 = WH.set_enabled(False, wait=True, timeout=0.5)
+        check(st4.enabled is False and fake_targets[1].hdr_enabled is False,
+              "Windows HDR 关闭并回读一致")
+        # 写入失败
+        fake32.ret = 87
+        try:
+            WH.set_enabled(True, wait=True, timeout=0.5)
+            fail_written = False
+        except WH.WindowsHdrError as exc:
+            fail_written = "不支持" in str(exc) or "失败" in str(exc)
+        check(fail_written, "Windows HDR 写入被系统拒绝时抛出明确错误")
+        fake32.ret = 0
+        # 回读不一致（系统接受写入但状态未变）
+        fake32.apply = False
+        try:
+            WH.set_enabled(True, wait=True, timeout=0.35)
+            fail_readback = False
+        except WH.WindowsHdrError as exc:
+            fail_readback = "回读校验失败" in str(exc)
+        check(fail_readback, "Windows HDR 回读校验失败会报错（不允许假成功）")
+    finally:
+        WH._user32 = _orig_user32
+        WH._enumerate_targets = _orig_enum
+
+    # 13.2 AI 场景推荐：HDR 适用场景 + 本机建议
+    r_sdr = _recommend("晚上关灯看电影", is_hdr=False, auto_hdr=True)
+    check(r_sdr.scene == "夜晚观影" and r_sdr.values.get("picture_mode") == 17
+          and r_sdr.is_hdr and r_sdr.needs_hdr_switch and r_sdr.mismatch is None,
+          "自动切域开启：SDR 下「晚上关灯看电影」推荐 HDR 电影（17）并标记需开启 HDR")
+    check(r_sdr.values.get("hdr_tone_mapping") == 1
+          and r_sdr.values.get("local_dimming") == 3,
+          "HDR 电影推荐：色调映射「层次」+ 精密控光「高」")
+    advise_all = " ".join(r_sdr.advice)
+    check("Windows HDR" in advise_all and "1152 分区" in advise_all
+          and "HDR 校准" in advise_all and "杜比视界" in advise_all,
+          "HDR 电影建议包含：仅 HDR 内容开启、HDR 校准、杜比视界限制与 1152 分区光晕")
+    r_game = _recommend("RPG 游戏", is_hdr=False, auto_hdr=True)
+    check(r_game.values.get("picture_mode") == 15
+          and r_game.values.get("hdr_tone_mapping") == 0
+          and "HGiG" in " ".join(r_game.advice),
+          "RPG 推荐 HDR 游戏 + HGiG 建议")
+    r_fps = _recommend("CS2 竞技", is_hdr=True, auto_hdr=True)
+    check(r_fps.values.get("picture_mode") == 4 and not r_fps.is_hdr
+          and r_fps.needs_hdr_switch and r_fps.values.get("local_dimming") == 1
+          and "320Hz" in " ".join(r_fps.advice),
+          "竞技场景推荐 SDR（关闭 HDR），精密控光低，并说明 320Hz 不适合 HDR")
+    r_office = _recommend("白天办公", is_hdr=True, auto_hdr=True)
+    check(not r_office.is_hdr and r_office.needs_hdr_switch
+          and "发灰" in " ".join(r_office.advice) and "光晕" in " ".join(r_office.advice),
+          "办公场景推荐 SDR，并说明 HDR 下发灰与文字光晕")
+    r_design = _recommend("设计修图", is_hdr=True, auto_hdr=True)
+    check(not r_design.is_hdr and "sRGB" in " ".join(r_design.advice),
+          "设计修图推荐保持 SDR，避免 HDR 影响色彩判断")
+    r_old = _recommend("HDR 电影", is_hdr=False, auto_hdr=False)
+    check(r_old.mismatch is not None and r_old.values.get("picture_mode") == 3,
+          "关闭自动切域时保留旧行为：SDR 下 HDR 场景给出不匹配提示")
+
+    # 13.3 界面手动开关 + AI 推荐套用自动切域 + 定时任务联动
+    mgr.set_sync(False)
+    primary = mgr.primary_session()
+    ctrl = primary.controller
+    main_mock = a if ctrl.client.device_id == a.device_id else b
+    hdr_env = {"supported": True, "enabled": False, "writes": []}
+
+    def fake_query():
+        return WH.WindowsHdrState(
+            supported=True, enabled=hdr_env["enabled"],
+            display_name="Mi Monitor", device_path="test://mi")
+
+    def fake_set(enabled, wait=True, timeout=3.5, target_key=None):
+        hdr_env["writes"].append(bool(enabled))
+        hdr_env["enabled"] = bool(enabled)
+        main_mock.is_hdr = bool(enabled)
+        return fake_query()
+
+    _orig_q, _orig_s = WH.query, WH.set_enabled
+    WH.query, WH.set_enabled = fake_query, fake_set
+    win._win_hdr_state = fake_query()
+    for sh in mgr.connected_sessions():
+        sh.controller.snapshot.signal_is_hdr = False
+    main_mock.is_hdr = False
+    try:
+        # 手动开启（显示页 / 浮窗共用同一入口）
+        target.clear(); hdr_env["writes"].clear()
+        win.request_windows_hdr(True, source="标题显示页")
+        pump(app, 1.7)
+        check(hdr_env["enabled"] and hdr_env["writes"] == [True]
+              and main_mock.is_hdr and ctrl.snapshot.signal_is_hdr is True,
+              "手动开启 Windows HDR：写入并等待显示器信号回读为 HDR")
+        check(win.disp_win_hdr.check.isChecked()
+              and win.disp_win_hdr_status.text_label.text() == "已开启"
+              and win.quick_panel.hdr_btn.text() == "HDR 开"
+              and win.quick_panel.hdr_btn.isChecked(),
+              "显示页与浮窗 HDR 开关状态同步回读结果")
+        pump(app, 0.1)
+        check("回读一致" in win.log_view.toPlainText(),
+              "手动切换成功写入回读一致日志")
+        # 浮窗关闭
+        win.quick_panel.hdr_btn.click()
+        pump(app, 1.7)
+        check(not hdr_env["enabled"] and main_mock.is_hdr is False
+              and win.disp_win_hdr_status.text_label.text() == "已关闭"
+              and win.quick_panel.hdr_btn.text() == "HDR 关",
+              "浮窗点击关闭 Windows HDR 并回读同步显示页")
+        # AI 推荐：SDR 下电影 → 自动开启 HDR 并写入 HDR 电影
+        win.switch_page("picture")
+        win.ai_scene_input.setText("晚上关灯看电影")
+        win._generate_ai_recommendation()
+        pump(app, 0.1)
+        rec_ui = win._ai_reco
+        check(rec_ui is not None and rec_ui.values.get("picture_mode") == 17
+              and rec_ui.needs_hdr_switch,
+              "界面 AI 推荐：自动切域可用时点击 HDR 场景不再被拦截")
+        check("使用建议" in win.ai_result_advice.text()
+              and "1152 分区" in win.ai_result_advice.text(),
+              "AI 结果区展示使用建议（含本机 1152 分区提示）")
+        target.clear(); hdr_env["writes"].clear()
+        win._apply_ai_recommendation()
+        pump(app, 2.0)
+        modes = [p.get("value") for c, p in target.commands
+                 if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+        check(hdr_env["writes"] == [True] and main_mock.is_hdr
+              and C.PICTURE_MODE_TO_MTK[17] in modes,
+              "AI 套用 HDR 电影：先切 Windows HDR + 回读信号域，再生效画面模式 17")
+        check(any("信号域联动完成" in m for m in CaptureLog.msgs),
+              "AI 联动切换写入回读完成日志")
+        # AI 推荐：HDR 下竞技 → 自动关闭 HDR 并写 SDR 游戏
+        win.ai_scene_input.setText("CS2 竞技")
+        win._generate_ai_recommendation()
+        pump(app, 0.1)
+        target.clear(); hdr_env["writes"].clear()
+        win._apply_ai_recommendation()
+        pump(app, 2.0)
+        modes2 = [p.get("value") for c, p in target.commands
+                  if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+        check(hdr_env["writes"] == [False] and main_mock.is_hdr is False
+              and C.PICTURE_MODE_TO_MTK[4] in modes2,
+              "AI 套用竞技场景：先关闭 Windows HDR 回读 SDR，再写 SDR 游戏模式")
+        # 定时任务弹窗：自动切域可用时允许选择与当前信号域不同的预设
+        prof_hdr_now = AUTO.Profile(name="HDR 电影", values={"picture_mode": 17})
+        prof_sdr_now = AUTO.Profile(name="SDR 办公", values={"picture_mode": 2})
+        dlg_auto = _TaskDialog([prof_hdr_now, prof_sdr_now], None, win,
+                               existing_rules=[], signal_is_hdr=False,
+                               auto_domain_switch=True)
+        check(dlg_auto.validate() is True,
+              "自动切域可用时定时任务允许选择 HDR 预设（不再拦截）")
+        dlg_auto.deleteLater()
+        # 定时任务应用 + 轮询还原：当前 SDR，规则要求 HDR 电影
+        AUTO.save_profiles([prof_hdr_now, prof_sdr_now])
+        target.clear(); hdr_env["writes"].clear()
+        win.automation.apply_profile(prof_hdr_now)
+        pump(app, 1.2)
+        check(hdr_env["writes"] == [True] and main_mock.is_hdr,
+              "定时任务应用 HDR 预设：自动切换 Windows HDR 并回读")
+        # 模拟用户手动关掉 Windows HDR，轮询应自动切回并还原预设
+        hdr_env["enabled"] = False
+        main_mock.is_hdr = False
+        ctrl.snapshot.signal_is_hdr = False
+        target.clear(); hdr_env["writes"].clear()
+        now_dt = time.localtime()
+        now_m = now_dt.tm_hour * 60 + now_dt.tm_min
+        def _fmt2(m):
+            m %= 1440
+            return f"{m // 60:02d}:{m % 60:02d}"
+        AUTO.save_rules([AUTO.ScheduleRule(
+            id="hdrpoll", profile_name="HDR 电影",
+            start=_fmt2(now_m - 30), end=_fmt2(now_m + 30), enabled=True)])
+        mark = len(CaptureLog.msgs)
+        win.automation.enforce_active_rule()
+        pump(app, 1.0)
+        back_modes = [p.get("value") for c, p in target.commands
+                      if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+        check(hdr_env["writes"] == [] and main_mock.is_hdr is False and not back_modes,
+              "时段内手动关闭 Windows HDR 属于临时调整，不自动回弹")
+        check(any("临时手动调整" in m for m in CaptureLog.msgs[mark:]),
+              "手动关闭 HDR 被记录为临时手动调整")
+        win.automation.restore_active_if_any("测试恢复")
+        pump(app, 2.2)
+        back_modes = [p.get("value") for c, p in target.commands
+                      if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+        check(hdr_env["writes"] == [True] and main_mock.is_hdr
+              and C.PICTURE_MODE_TO_MTK[17] in back_modes,
+              "恢复自动化预设：自动切回 HDR 并还原画面模式 17")
+    finally:
+        WH.query, WH.set_enabled = _orig_q, _orig_s
+        AUTO.save_rules([])
+        AUTO.save_profiles([])
+        win._win_hdr_state = WH.WindowsHdrState(supported=False, error="测试环境未启用")
+        win.automation.reconcile_rules()
+        win._refresh_profile_list()
+
+    print("\n=== 14. 回读校验 / 数值域映射 / 场景预设详情 / 标准设置 / 临时手动层 / 导入导出 ===")
+    from core import config_io as CFG_IO
+    from ui.window import SavePresetDialog as _SavePresetDialog
+
+    # 14.1 数值域修复：色温、伽马偏移、色调映射、零值回读
+    main_mock.is_hdr = False
+    ctrl.snapshot.signal_is_hdr = False
+    target.clear()
+    ctrl.set_color_temp(2)
+    clr_jni = [p.get("value") for c, p in target.commands
+               if c == "jni.set" and p.get("key") == "g_video__clr_temp"]
+    clr_set = [str(p.get("value")) for c, p in target.commands
+               if c == "setting.set" and p.get("key") == "picture_color_temperature"]
+    check(clr_jni == [C.COLOR_TEMP_TO_MTK[2]] and clr_set == [str(C.COLOR_TEMP_TO_MTK[2])],
+          "色温固定写入 MTK 值域（暖色→3），Settings 与 JNI 一致")
+    ctrl.refresh("overview", wait=True)
+    check(ctrl.snapshot.color_temp == 2, "色温回读正确（暖色，不再被 Settings 旧域值带偏）")
+
+    target.clear()
+    ctrl.set_gamma_offset(1)
+    go_jni = [p.get("value") for c, p in target.commands
+              if c == "jni.set" and p.get("key") == "g_disp__disp_gamma"]
+    go_set = [str(p.get("value")) for c, p in target.commands
+              if c == "setting.set" and p.get("key") == "picture_gamma"]
+    check(go_jni == [C.GAMMA_OFFSET_TO_MTK[1]] and go_set == [str(C.GAMMA_OFFSET_TO_MTK[1])],
+          "伽马偏移写入固件值域（+1→7）并镜像到 Settings")
+    ctrl.refresh("overview", wait=True)
+    check(ctrl.snapshot.gamma_offset == 1, "伽马偏移回读正确（+1）")
+
+    ctrl.set_hdr_tone_mapping(0)
+    ctrl.refresh("overview", wait=True)
+    check(ctrl.snapshot.hdr_tone_mapping == 0,
+          "HDR 色调映射回读以 Settings 为准（HGiG 0 不被旧 JNI 值覆盖）")
+
+    target.clear()
+    ctrl.set_picture_jni_field("local_dimming", 0,
+                               ["picture_local_dimming", "tv_picture_video_local_dimming"])
+    ctrl.set_picture_setting_field("color_space", 0,
+                                   ["tv_picture_advanced_video_color_space",
+                                    "tv_picture_video_color_space"])
+    # 真机上色域设置会同步到硬件 JNI；模拟器默认返回 "2"，这里同步为 0
+    main_mock.jni["g_video__vid_gamut_mapping_mode"] = 0
+    ctrl.refresh("overview", wait=True)
+    check(ctrl.snapshot.local_dimming == 0 and ctrl.snapshot.color_space == 0,
+          "精密控光 / 色域的 0 档可正确回读（不再被当成空值跳过）")
+
+    # 14.2 统一写入通道 + 回读逐项核对 + 未对齐自动重试一次
+    ctrl.set_color_temp(0)
+    ctrl.refresh("overview", wait=True)
+    main_mock.ignore_jni.add("g_video__clr_temp")
+    target.clear()
+    CaptureLog.msgs.clear()
+    _prev_ctrl_log = ctrl.on_log
+    ctrl.on_log = CaptureLog()
+    try:
+        mism = ctrl.apply_config({"color_temp": 2, "backlight": 66}, name="回读测试")
+    finally:
+        ctrl.on_log = _prev_ctrl_log
+    main_mock.ignore_jni.discard("g_video__clr_temp")
+    check([k for k, _, _ in mism] == ["color_temp"],
+          "回读核对发现未对齐字段（色温），已对齐的背光不计入")
+    retry_clr = [p for c, p in target.commands
+                 if c == "jni.set" and p.get("key") == "g_video__clr_temp"]
+    check(len(retry_clr) == 2, "回读未对齐自动补写重试一次（色温写入 2 次）")
+    pump(app, 0.2)
+    check(any("回读测试" in m and "回读校验未对齐" in m and "色温" in m
+              and "实际" in m for m in CaptureLog.msgs),
+          f"回读未对齐写入日志（含字段、期望值与实际值）{CaptureLog.msgs[-2:]}")
+    target.clear()
+    CaptureLog.msgs.clear()
+    _prev_ctrl_log = ctrl.on_log
+    ctrl.on_log = CaptureLog()
+    try:
+        mism2 = ctrl.apply_config({"color_temp": 2, "backlight": 66}, name="对齐测试")
+    finally:
+        ctrl.on_log = _prev_ctrl_log
+    check(not mism2, "修正后再次套用回读全部对齐")
+    pump(app, 0.2)
+    check(any("对齐测试" in m and "全部对齐" in m for m in CaptureLog.msgs),
+          f"回读全部对齐写入日志 {CaptureLog.msgs[-2:]}")
+
+    # 14.3 AI 存为场景预设：两个复选框默认不勾，勾选才抓取当前声音/氛围灯
+    spd = _SavePresetDialog("夜晚观影", win)
+    check(not spd.include_audio and not spd.include_light,
+          "存为场景预设弹窗两个复选框默认不勾选")
+    spd.deleteLater()
+    snap_demo = Snapshot(volume=42, muted=False, sound_mode=1, audio_output_device=0,
+                         light_mode=2, light_illumination=7, light_color_value=3)
+    rec_demo = _recommend("白天办公", is_hdr=False, auto_hdr=True)
+    p0 = win._compose_ai_profile("纯画面", rec_demo, snap_demo, False, False)
+    check(not p0.apply_audio and not p0.apply_light
+          and not any(k in p0.values for k in ("volume", "sound_mode", "light_mode"))
+          and p0.values.get("picture_mode") == 2,
+          "不勾选：预设只保存画面参数，不含声音/氛围灯字段与应用开关")
+    p1 = win._compose_ai_profile("带声音灯光", rec_demo, snap_demo, True, True)
+    check(p1.apply_audio and p1.apply_light and p1.values.get("volume") == 42
+          and p1.values.get("sound_mode") == 1 and p1.values.get("light_mode") == 2
+          and p1.values.get("light_color_value") == 3,
+          "勾选后抓取当前显示器声音与氛围灯配置一并保存")
+    AUTO.save_profiles([p1])
+    win._selected_profile_name = "带声音灯光"
+    win._refresh_profile_list()
+    target.clear()
+    win.automation.apply_profile(p1)
+    pump(app, 0.8)
+    vol_set = [p.get("value") for c, p in target.commands if c == "volume.set"]
+    light_set = [p for c, p in target.commands if c == "light.set"]
+    check(vol_set == [42] and bool(light_set) and light_set[-1].get("mode") == "solid",
+          "勾选声音/氛围灯的预设套用时同时写入音量与氛围灯")
+
+    # 14.4 页面调整：场景预设页 / 标准设置 / 自动化页
+    check("场景预设" in win.nav_buttons["picture"].text(), "「显示」菜单已更名为「场景预设」")
+    ov_host = win._pages["overview"].widget()
+    pic_host = win._pages["picture"].widget()
+    aut_host = win._pages["automation"].widget()
+    check(ov_host.isAncestorOf(win.auto_hdr_link) and ov_host.isAncestorOf(win.disp_usbc_type)
+          and ov_host.isAncestorOf(win.disp_light_sensor),
+          "亮度跟随、USB-C 与自动调整亮度已迁到概览「标准设置」")
+    check(pic_host.isAncestorOf(win.profile_name) and pic_host.isAncestorOf(win.profile_detail_host),
+          "场景预设列表与预设详情位于「场景预设」页")
+    check(aut_host.isAncestorOf(win.btn_add_task) and aut_host.isAncestorOf(win.auto_timeline),
+          "自动化页保留时间线与定时任务")
+    check(aut_host.isAncestorOf(win.btn_manage_profiles), "自动化页保留「管理场景预设」入口")
+    game_host = win._pages["game"].widget()
+    check(game_host.isAncestorOf(win.game_crosshair) and game_host.isAncestorOf(win.game_320),
+          "游戏页保留独立手动场景控件")
+
+    # 14.5 预设详情：选中即展示画面/声音/氛围灯，标注不应用，展示与当前差异
+    pA = AUTO.Profile(name="电影A", values={"picture_mode": 3, "backlight": 35, "color_temp": 2},
+                      apply_audio=False, apply_light=False)
+    pB = AUTO.Profile(name="办公B", values={"picture_mode": 2, "backlight": 60, "volume": 30,
+                                           "sound_mode": 0, "light_mode": 4},
+                      apply_audio=True, apply_light=True)
+    AUTO.save_profiles([pA, pB])
+    AUTO.save_rules([], None)
+    win._selected_profile_name = "电影A"
+    win._refresh_profile_list()
+    pump(app, 0.1)
+    joined = " ".join(lb.text() for lb in win.profile_detail_host.findChildren(QLabel))
+    check("电影A" in joined and "画面模式" in joined and "背光" in joined
+          and "不应用 · 套用时保持当前音量与音效" in joined
+          and "不应用 · 套用时保持当前氛围灯" in joined,
+          "选中预设即展示详情，未包含的声音/氛围灯标注不应用")
+    check(any(b.text() == "修改" for b in _walk_buttons(win.profile_detail_layout)),
+          "详情区提供应用 / 修改 / 删除按钮")
+    win._select_profile("办公B")
+    pump(app, 0.1)
+    joined_b = " ".join(lb.text() for lb in win.profile_detail_host.findChildren(QLabel))
+    check(win._selected_profile_name == "办公B" and "音量" in joined_b and "30%" in joined_b
+          and "氛围灯模式" in joined_b,
+          "切换选中预设后详情展示声音与氛围灯配置")
+    ctrl.snapshot.signal_is_hdr = False
+    for k, v in (("picture_mode", 2), ("backlight", 60), ("volume", 30),
+                 ("sound_mode", 0), ("light_mode", 4)):
+        setattr(ctrl.snapshot, k, v)
+    win._update_profile_match()
+    check(win.preset_match_pill.text_label.text() == "与当前一致",
+          "预设详情显示「与当前一致」")
+    ctrl.snapshot.backlight = 80
+    win._update_profile_match()
+    check("1 项不同" in win.preset_match_pill.text_label.text()
+          and "背光" in win.preset_match_note.text(),
+          "预设详情显示与当前不同的项数与具体字段")
+
+    # 亮度跟随开启时精密控光由标准设置接管
+    s_obj = load_settings()
+    s_obj["hdr_dimming_link"] = True
+    save_settings(s_obj)
+    try:
+        check("local_dimming" not in AUTO.conflict_fields(
+            AUTO.Profile(name="x", values={"local_dimming": 3}), ctrl.snapshot),
+            "亮度跟随开启时预设里的精密控光不参与冲突判断")
+        ctrl.snapshot.local_dimming = 1
+        target.clear()
+        ctrl.apply_config({"local_dimming": 3, "backlight": 60}, name="接管测试")
+        dim_jni = [p for c, p in target.commands
+                   if c == "jni.set" and p.get("key") == "g_video__vid_local_dimming"]
+        check(not dim_jni, "亮度跟随开启时套用预设跳过精密控光写入")
+    finally:
+        s_obj = load_settings()
+        s_obj["hdr_dimming_link"] = False
+        save_settings(s_obj)
+
+    # 14.6 临时手动层：不自动回弹、一键恢复、退出/重启/重连恢复、时段外保持
+    _now = time.localtime()
+    _now_m = _now.tm_hour * 60 + _now.tm_min
+    _fmt3 = lambda m: f"{(m % 1440) // 60:02d}:{(m % 1440) % 60:02d}"
+    p_auto = AUTO.Profile(name="自动化办公",
+                          values={"picture_mode": 2, "backlight": 55, "contrast": 48},
+                          apply_audio=False, apply_light=False)
+    AUTO.save_profiles([p_auto])
+    AUTO.save_rules([AUTO.ScheduleRule(id="auto1", profile_name="自动化办公",
+                                       start=_fmt3(_now_m - 60), end=_fmt3(_now_m + 60),
+                                       enabled=True)])
+    ctrl.snapshot.signal_is_hdr = False
+    win._selected_profile_name = "自动化办公"
+    win._refresh_profile_list()
+    win.automation.restore_active_if_any("测试初始套用")
+    pump(app, 0.6)
+    ctrl.set_backlight(80)
+    ctrl.snapshot.backlight = 80
+    target.clear()
+    CaptureLog.msgs.clear()
+    win.automation.enforce_active_rule()
+    check(not any(c == "backlight.set" for c, _ in target.commands),
+          "时段内手动改背光后轮询不再自动回弹")
+    check(any("临时手动调整" in m for m in CaptureLog.msgs),
+          "偏差记录为临时手动调整（含期望/实际值）")
+    win.switch_page("overview")
+    pump(app, 0.1)
+    win._refresh_override_bar()
+    check(win.ov_override_bar.isVisible() and "临时手动调整" in win.ov_override_label.text()
+          and "背光" in win.ov_override_label.text(),
+          "概览顶部显示临时手动调整提示条与差异项")
+    win._restore_active_profile()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        pump(app, 0.15)
+        if any(c == "backlight.set" for c, _ in target.commands):
+            break
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(bool(backs) and backs[-1] == 55, "点击「恢复自动化预设」按任务还原背光 (55)")
+    win._refresh_override_bar()
+    check(not win.ov_override_bar.isVisible(), "恢复后提示条自动隐藏")
+
+    ctrl.set_backlight(80)
+    ctrl.snapshot.backlight = 80
+    target.clear()
+    ok_exit = win._restore_active_on_exit()
+    pump(app, 0.6)
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(ok_exit and bool(backs) and backs[-1] == 55, "退出程序前按生效任务还原一次")
+
+    ctrl.set_backlight(80)
+    ctrl.snapshot.backlight = 80
+    eng_new = AUTO.AutomationEngine(mgr, lambda lv, m: None)
+    target.clear()
+    eng_new._tick()
+    pump(app, 0.6)
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(eng_new._bootstrapped and bool(backs) and backs[-1] == 55,
+          "重启后新调度引擎强制重新套用当前生效任务（清除临时调整）")
+
+    ctrl.set_backlight(80)
+    ctrl.snapshot.backlight = 80
+    target.clear()
+    eng_new.notify_connected()
+    pump(app, 0.6)
+    backs = [p.get("value") for c, p in target.commands if c == "backlight.set"]
+    check(bool(backs) and backs[-1] == 55, "显示器重连后补套一次当前生效的自动化预设")
+
+    AUTO.save_rules([], None)
+    eng_new.reconcile_rules()
+    ctrl.set_backlight(77)
+    ctrl.snapshot.backlight = 77
+    target.clear()
+    win.automation.enforce_active_rule()
+    eng_new.enforce_active_rule()
+    check(not any(c == "backlight.set" for c, _ in target.commands),
+          "自动化时段外手动调整一直生效")
+    win._refresh_override_bar()
+    check(not win.ov_override_bar.isVisible(), "无生效任务时隐藏临时调整提示条")
+
+    # 14.7 配置导入导出（不含配对凭据）
+    AUTO.save_profiles([AUTO.Profile(name="导出预设",
+                                     values={"picture_mode": 2, "backlight": 42},
+                                     apply_audio=True, apply_light=False)])
+    AUTO.save_rules([AUTO.ScheduleRule(id="exp1", profile_name="导出预设",
+                                       start="09:00", end="12:00", enabled=True)])
+    s_obj = load_settings()
+    s_obj["theme"] = "dark"
+    s_obj["auto_switch_windows_hdr"] = False
+    save_settings(s_obj)
+    cfg_path = TMP_HOME / "backup-config.json"
+    data = CFG_IO.export_to_file(cfg_path)
+    dumped = json.dumps(data, ensure_ascii=False)
+    check(cfg_path.exists() and data.get("kind") == "gpro-copilot-config"
+          and len(data.get("profiles", [])) == 1 and len(data.get("rules", [])) == 1
+          and data.get("settings", {}).get("auto_switch_windows_hdr") is False
+          and "device_id" not in dumped and "token" not in dumped,
+          "导出配置包含场景预设、定时任务与偏好设置，不含配对凭据")
+    AUTO.save_profiles([])
+    AUTO.save_rules([], None)
+    s_obj = load_settings()
+    s_obj["auto_switch_windows_hdr"] = True
+    save_settings(s_obj)
+    raw_cfg = CFG_IO.read_config(cfg_path)
+    summary = CFG_IO.apply_import(raw_cfg)
+    imp_profiles = AUTO.load_profiles()
+    imp_rules = AUTO.load_rules()
+    check(summary["profiles"] == 1 and summary["rules"] == 1
+          and imp_profiles[0].name == "导出预设"
+          and imp_profiles[0].values.get("backlight") == 42
+          and imp_rules[0].start == "09:00" and imp_rules[0].end == "12:00"
+          and load_settings().get("auto_switch_windows_hdr") is False
+          and AUTO.load_schedule_session() is None,
+          "导入配置恢复场景预设、定时任务与偏好设置并重置调度会话")
+    bad_path = TMP_HOME / "bad-config.json"
+    bad_path.write_text('{"kind": "other"}', encoding="utf-8")
+    try:
+        CFG_IO.read_config(bad_path)
+        bad_rejected = False
+    except ValueError as exc:
+        bad_rejected = "配置" in str(exc)
+    check(bad_rejected, "导入非法配置文件给出明确中文错误")
+    check(hasattr(win, "btn_export_config") and hasattr(win, "btn_import_config"),
+          "设置页提供导出配置 / 导入配置入口")
+    # 15. 界面优化：侧栏底部 / 显示器重命名 / 开关与下拉 / 主题背景
+    print("\n=== 15. 界面组件与布局优化 ===")
+    from PyQt6.QtCore import QPoint, QRect
+    from PyQt6.QtWidgets import QCheckBox, QLabel, QMessageBox
+    from ui.icons import make_icon
+    from ui.widgets import ControlPicker, ElidedLabel, StyledComboBox, ToggleSwitch
+    from ui.window import RenameDialog as _RenameDialog
+
+    win.switch_page("settings")
+    pump(app, 0.15)
+    check(all(not b.icon().isNull() for b in win.nav_buttons.values()),
+          "侧栏导航项使用统一自绘图标")
+    check(not any(l.objectName() == "SectionLabel" and l.text() in ("自动化", "设置")
+                  for l in win.sidebar.findChildren(QLabel)),
+          "侧栏分组改用小号分组标题（不使用旧 SectionLabel）")
+    check(set(win.side_sections) == {"画面", "自动化", "设置"}
+          and all(s.objectName() == "SideSection" for s in win.side_sections.values()),
+          "侧栏按画面 / 自动化 / 设置分组显示参考样图式小标题")
+    check(isinstance(win.side_sync_label, ElidedLabel),
+          "侧栏底部说明文字超宽时自动省略")
+
+    side = win.sidebar
+    in_bounds = True
+    for w in (win.btn_quick_panel, win.btn_refresh_side, win.side_status_pill,
+              win.side_sync_label):
+        geo = QRect(w.mapTo(side, QPoint(0, 0)), w.size())
+        if geo.left() < 0 or geo.right() > side.width():
+            in_bounds = False
+    check(in_bounds, "侧栏底部状态卡、浮窗与刷新按钮完整位于侧栏宽度内")
+    check(win.btn_quick_panel.text() == "" and win.btn_refresh_side.text() == ""
+          and not win.btn_quick_panel.icon().isNull(),
+          "侧栏底部操作按钮改为图标按钮")
+    status_fm = win.side_status_label.fontMetrics()
+    check(status_fm.horizontalAdvance(win.side_status_label.text())
+          <= win.side_status_label.width() + 1,
+          f"底部连接状态文字完整显示（{win.side_status_label.text()}）")
+    check(not win.device_more.isHidden() and win.device_list.count() == 2,
+          "多台显示器时设置页显示已配对列表")
+
+    # 15.2 设置页显示器重命名
+    prim = win._primary_device_session()
+    old_alias = prim.cred.alias if prim else ""
+    check(prim is not None and win.set_alias.isEnabled()
+          and win.set_alias.text() == (prim.cred.alias or prim.label),
+          "设置页显示器名称输入框已回填当前名称")
+    win.set_alias.setText("书房大屏")
+    win._apply_alias_rename()
+    pump(app, 0.15)
+    check(prim.cred.alias == "书房大屏", "设置页重命名保存到当前显示器")
+    check("书房大屏" in win.side_sync_label.full_text(),
+          "重命名后侧栏底部同步显示新名称")
+    check(any(d.alias == "书房大屏" for d in load_devices()),
+          "重命名持久化到凭据文件")
+    check("已重命名显示器" in win.log_view.toPlainText(),
+          "重命名写入运行日志")
+    win.set_alias.setText("书房超长名称测试显示器大屏")
+    win._apply_alias_rename()
+    pump(app, 0.15)
+    check("…" in win.side_sync_label.text()
+          and win.side_sync_label.toolTip().startswith("台式机模式")
+          or "…" in win.side_sync_label.text(),
+          "超长显示器名称在侧栏自动省略而不撑破布局")
+
+    orig_warn = QMessageBox.warning
+    QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+    try:
+        rdlg = _RenameDialog("书房大屏", win)
+        rdlg.ed_name.setText("   ")
+        empty_rejected = rdlg.validate() is False
+        rdlg.ed_name.setText("客厅大屏")
+        ok_valid = rdlg.validate() is True and rdlg.name == "客厅大屏"
+        rdlg.deleteLater()
+        check(empty_rejected and ok_valid, "重命名弹窗校验空名称并返回新名称")
+        win.set_alias.setText("   ")
+        win._apply_alias_rename()
+        check(prim.cred.alias == "书房超长名称测试显示器大屏",
+              "设置页空名称不会覆盖现有显示器名称")
+    finally:
+        QMessageBox.warning = orig_warn
+    win.manager.set_alias(prim.key, old_alias)
+    win._refresh_device_rows()
+    win._update_status_pill()
+    pump(app, 0.1)
+
+    # 15.3 自绘开关与下拉框
+    sw = win.profile_include_audio
+    check(isinstance(sw, ToggleSwitch) and isinstance(sw, QCheckBox),
+          "开关为自绘滑钮并保留 QCheckBox 接口")
+    sw.setChecked(False)
+    check(sw.isChecked() is False and sw._offset == 0.0,
+          "开关同步关闭时滑块立即到位")
+    sw.setChecked(True)
+    check(sw.isChecked() is True and sw._offset == 1.0,
+          "开关同步开启时滑块立即到位")
+    cp = win.set_close_behavior
+    check(isinstance(cp.combo, StyledComboBox), "下拉框使用自绘箭头样式")
+    text_w = cp.combo.fontMetrics().horizontalAdvance("最小化到托盘")
+    check(cp.combo.width() >= text_w + 40,
+          f"下拉框宽度按最长选项自适应（宽 {cp.combo.width()}，文字 {text_w}）")
+    narrow = []
+    for picker in win.findChildren(ControlPicker):
+        cb = picker.combo
+        fm = cb.fontMetrics()
+        longest = max((fm.horizontalAdvance(cb.itemText(i))
+                       for i in range(cb.count())), default=0)
+        if cb.width() < longest + 34:
+            narrow.append((picker.title_label.text(), cb.width(), longest))
+    check(not narrow, f"所有下拉框均不截断最长选项 {narrow[:3]}")
+
+    # 15.4 深浅主题切换：图标重绘 + 页面透明透出自绘渐变
+    s_now = load_settings()
+    orig_theme = s_now.get("theme", "system")
+    s_now["theme"] = "dark"
+    save_settings(s_now)
+    win.apply_theme()
+    pump(app, 0.15)
+    check(win._dark is True and all(not b.icon().isNull() for b in win.nav_buttons.values()),
+          "切换深色主题后导航图标重新着色")
+    check(win._pages["overview"].viewport().autoFillBackground() is False
+          and win._pages["overview"].widget().autoFillBackground() is False,
+          "页面视口与宿主透明（深浅主题均透出自绘渐变背景）")
+    shot = win.grab().toImage()
+    px = shot.pixelColor(win.sidebar.width() + 26, 18)
+    check(px.lightness() < 130,
+          f"深色主题内容区背景为深色渐变而非系统浅灰 (lightness={px.lightness()})")
+    s_now["theme"] = "system"
+    save_settings(s_now)
+    win.apply_theme()
+    pump(app, 0.1)
+    check(win._dark is win._is_dark(), "主题恢复为跟随系统")
+
+    print("\n=== 16. 悬浮球悬停展开、对比度与画面模式快捷选择 ===")
+    from PyQt6.QtCore import Qt, QPoint
+    qp = win.quick_panel
+    ctrl = win.manager.primary_session().controller
+    target_agent = a if ctrl.client.device_id == a.device_id else b
+
+    check(qp.ball.isVisible() and not qp.isVisible(),
+          "启动后显示悬浮球且快捷面板默认收起")
+    check(bool(qp.ball.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+          and qp.ball.toolTip() != "", "悬浮球置顶且带操作提示")
+    qp._on_ball_hovered()
+    pump(app, 0.45)
+    avail = app.primaryScreen().availableGeometry()
+    check(qp.isVisible(), "鼠标悬停悬浮球后展开快捷面板")
+    check(avail.contains(qp.geometry()), "展开的面板完整位于屏幕可用区域内")
+    check(abs(qp.geometry().center().y() - qp.ball.geometry().center().y()) < 40,
+          "面板纵向对齐悬浮球展开")
+
+    # 16.1 面板布局与参考样图：HDR 置顶、对比度快捷控制、画面模式按钮完整样式
+    hdr_y = qp.hdr_card.mapTo(qp, QPoint(0, 0)).y()
+    mode_y = qp.mode_card.mapTo(qp, QPoint(0, 0)).y()
+    check(hdr_y < mode_y, "Windows HDR 开关位于快捷面板最上方（画面模式之上）")
+    check(hasattr(qp, "contrast") and qp.contrast.objectName() != "",
+          "快捷面板提供对比度控制")
+    target_agent.clear()
+    ctrl.snapshot.signal_is_hdr = False
+    ctrl.snapshot.picture_mode = 2
+    ctrl.snapshot.contrast = 50
+    qp._sync_controls()
+    check(qp.contrast.value_label.text() == "50%" and qp.contrast.slider.value() == 50,
+          "对比度滑块同步当前回读值")
+    qp.contrast.slider.setValue(64)   # 触发 valueChanged → _on_contrast
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not any(
+            c == "setting.set" and p.get("key") == "picture_contrast"
+            for c, p in target_agent.commands):
+        pump(app, 0.05)
+    contrast_cmds = [p for c, p in target_agent.commands
+                     if c == "setting.set" and p.get("key") == "picture_contrast"]
+    check(any(str(p.get("value")) == "64" for p in contrast_cmds),
+          f"拖动对比度滑块下发 picture_contrast=64 (got={contrast_cmds[:2]})")
+    qp.contrast.set_value(50)
+    qp._sync_controls()
+    check(all(b.objectName() == "PanelSegment" for b in
+              list(qp.mode_sdr.buttons.values()) + list(qp.mode_hdr.buttons.values())),
+          "画面模式按钮使用完整的 PanelSegment 样式（选中/悬停/禁用态齐备）")
+    app_qss = app.styleSheet()
+    check(all(sel in app_qss for sel in (
+        "QPushButton#PanelSegment:hover", "QPushButton#PanelSegment:pressed",
+        "QPushButton#PanelSegment:checked", "QPushButton#PanelSegment:disabled")),
+        "全局样式表包含画面模式按钮的悬停/按压/选中/禁用完整状态")
+    qp.mode_sdr.set_value(3)
+    pump(app, 0.05)
+    checked_img = qp.mode_sdr.buttons[3].grab().toImage()
+    cpx = checked_img.pixelColor(checked_img.width() // 2, max(3, checked_img.height() // 8))
+    check(cpx.blue() > cpx.red() + 40,
+          f"画面模式选中按钮实际渲染为强调色底（rgb={cpx.red()},{cpx.green()},{cpx.blue()}）")
+    ctrl.snapshot.picture_mode = 2
+    qp._sync_controls()
+    pump(app, 0.2)
+
+    # 画面模式快捷选择：SDR 域
+    target_agent.clear()
+    ctrl.snapshot.signal_is_hdr = False
+    ctrl.snapshot.picture_mode = 2
+    qp._sync_controls()
+    check(qp.mode_stack.currentIndex() == 0 and qp.mode_sdr.value() == 2
+          and qp.mode_hint.text() == "标准",
+          "SDR 信号下悬浮球面板显示三档画面模式并选中当前模式")
+    check(qp.ball._connected is True, "连接后悬浮球状态点为已连接")
+    target_agent.clear()
+    qp.mode_sdr.buttons[3].click()
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not any(
+            c == "jni.set" and p.get("key") == "g_video__picture_mode"
+            for c, p in target_agent.commands):
+        pump(app, 0.05)
+    vals = [p.get("value") for c, p in target_agent.commands
+            if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+    check(vals == [C.PICTURE_MODE_TO_MTK[3]],
+          f"悬浮球面板点击「电影」下发固件画面模式 (got={vals})")
+
+    # 画面模式快捷选择：HDR 域
+    ctrl.snapshot.signal_is_hdr = True
+    ctrl.snapshot.picture_mode = 22
+    qp._sync_controls()
+    check(qp.mode_stack.currentIndex() == 1 and qp.mode_hdr.value() == 22,
+          "HDR 信号下悬浮球面板切换到 HDR 三档")
+    target_agent.clear()
+    qp.mode_hdr.buttons[15].click()
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not any(
+            c == "jni.set" and p.get("key") == "g_video__picture_mode"
+            for c, p in target_agent.commands):
+        pump(app, 0.05)
+    vals = [p.get("value") for c, p in target_agent.commands
+            if c == "jni.set" and p.get("key") == "g_video__picture_mode"]
+    check(vals == [C.PICTURE_MODE_TO_MTK[15]],
+          f"悬浮球面板点击「HDR 游戏」下发固件画面模式 (got={vals})")
+    ctrl.snapshot.signal_is_hdr = False
+    ctrl.snapshot.picture_mode = 2
+    qp._sync_controls()
+    pump(app, 0.3)
+
+    # 鼠标移开自动收起
+    qp._cursor_inside = lambda: False
+    qp._outside_since = time.monotonic() - 1.0
+    qp._tick()
+    check(not qp.isVisible() and qp.ball.isVisible(),
+          "鼠标移出后面板自动收起并保留悬浮球")
+    del qp._cursor_inside
+
+    # 固定打开
+    qp._set_sticky(True)
+    pump(app, 0.25)
+    check(qp.isVisible() and qp._sticky, "选择固定打开后重新展开面板")
+    qp._cursor_inside = lambda: False
+    qp._outside_since = time.monotonic() - 1.0
+    qp._tick()
+    check(qp.isVisible(), "固定打开时鼠标移开不自动收起")
+    qp._set_sticky(False)
+    qp._outside_since = time.monotonic() - 1.0
+    qp._tick()
+    check(not qp.isVisible(), "取消固定打开后鼠标在外自动收起")
+    del qp._cursor_inside
+
+    # 托盘 / 侧栏入口
+    qp.toggle()
+    pump(app, 0.25)
+    check(not qp.ball.isVisible() and not qp.isVisible(),
+          "点击入口再次触发时隐藏悬浮球与面板")
+    qp.toggle()
+    pump(app, 0.25)
+    check(qp.ball.isVisible() and qp.isVisible(),
+          "点击入口显示悬浮球并展开快捷面板")
+
+    # 拖动约束在屏幕可用区域内
+    off = qp.ball.clamp_to_screen(QPoint(-400, -400))
+    check(off.x() >= avail.left() and off.y() >= avail.top(),
+          "悬浮球拖动位置被约束在屏幕可用区域内")
+    qp.hide_all()
+
+    print("\n=== 17. 准星下拉框 + 信号源/胶囊按钮统一样式 ===")
+    from PyQt6.QtWidgets import QPushButton
+    from ui.icons import source_icon_name
+    from ui.widgets import ControlPicker as _CP
+    # 17.1 准星样式改为下拉框
+    check(isinstance(win.game_crosshair, _CP)
+          and win.game_crosshair.combo.count() == len(C.CROSSHAIR_OPTIONS),
+          "准星样式改为下拉框并包含全部准星选项")
+    check(not hasattr(win.game_crosshair, "buttons")
+          and win.game_crosshair.combo.currentText() in [t for t, _ in C.CROSSHAIR_OPTIONS],
+          "准星样式不再使用网格按钮")
+    # 17.2 信号源按钮：等宽胶囊 + 每种端口独立图标
+    win.switch_page("overview")
+    win.show()
+    pump(app, 0.25)
+    src_btns = [win.ov_source.buttons[v] for _, v in C.INPUT_SOURCES]
+    widths = {b.width() for b in src_btns}
+    heights = {b.height() for b in src_btns}
+    check(max(widths) - min(widths) <= 1 and len(heights) == 1
+          and next(iter(heights)) >= 34,
+          f"主窗口信号源按钮等宽等高 (widths={sorted(widths)}, heights={sorted(heights)})")
+    check(all(not b.icon().isNull() for b in src_btns),
+          "主窗口信号源按钮全部带端口图标")
+    icon_names = [n for b, n, *_ in win._icon_btns if b in src_btns]
+    check(icon_names == [source_icon_name(v) for _, v in C.INPUT_SOURCES]
+          and len({source_icon_name(v) for _, v in C.INPUT_SOURCES}) == 3,
+          f"信号源图标按端口区分 HDMI / DP / USB-C (got={icon_names})")
+    check(all(b.property("srcIcon") is not None for b in qp.source_buttons.values()),
+          "悬浮窗信号源按钮同样按端口挂载图标")
+    p_btns = [qp.source_buttons[v] for _, v in C.INPUT_SOURCES]
+    pw = {b.width() for b in p_btns}
+    ph = {b.height() for b in p_btns}
+    check(max(pw) - min(pw) <= 1 and len(ph) == 1,
+          f"悬浮窗信号源按钮等宽等高 (widths={sorted(pw)}, heights={sorted(ph)})")
+    check(all(b.objectName() == "PanelSource" and not b.icon().isNull() for b in p_btns),
+          "悬浮窗信号源按钮使用统一胶囊样式且图标非空")
+    # 选中态：强调色底 + 图标换白色
+    win.ov_source.set_value(C.INPUT_USBC)
+    pump(app, 0.1)
+    sel_img = win.ov_source.buttons[C.INPUT_USBC].grab().toImage()
+    spx = sel_img.pixelColor(6, sel_img.height() // 2)
+    check(spx.blue() > spx.red() + 40,
+          f"信号源选中按钮渲染为强调色实底 (rgb={spx.red()},{spx.green()},{spx.blue()})")
+    # 画面模式/游戏子模式等分段按钮共用同一套胶囊规范
+    seg_btns = list(win.ov_sdr_modes.buttons.values()) + list(win.game_preset.buttons.values())
+    check(all(b.objectName() == "Segment" for b in seg_btns),
+          "概览画面模式与游戏子模式按钮共用 Segment 胶囊样式")
+    qss_now = app.styleSheet()
+    check("border-radius: 12px" in qss_now and "QPushButton#Segment:checked:hover" in qss_now
+          and "QPushButton#PanelSource:checked:hover" in qss_now,
+          "全局样式表包含胶囊圆角与选中悬停态")
+    check(len({b.width() for b in win.game_preset.buttons.values()}) <= 2,
+          "游戏子模式按钮列宽对齐")
+
+    # 还原默认设置并清理
+    s_obj = load_settings()
+    s_obj["theme"] = "system"
+    s_obj["auto_switch_windows_hdr"] = True
+    save_settings(s_obj)
+    AUTO.save_rules([], None)
+    AUTO.save_profiles([])
+    win._selected_profile_name = None
+    win._refresh_profile_list()
+
+    for w in app.topLevelWidgets():
+        if isinstance(w, _QMB):
+            w.close()
+
+    win.automation.stop()
+    win.close()
+    mgr.close_all()
+    a.close(); b.close()
+    shutil.rmtree(TMP_HOME, ignore_errors=True)
+
+    print("\n" + "=" * 56)
+    if errors:
+        print(f"验证结束：{len(errors)} 项失败")
+        for e in errors:
+            print("  -", e)
+        sys.exit(1)
+    print("全部验证通过：协议 / 双屏同步 / 控件映射 / 防抖 / 滚动条 / 自动化 / 日志")
+
+
+if __name__ == "__main__":
+    main()
