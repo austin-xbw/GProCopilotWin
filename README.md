@@ -1,123 +1,161 @@
 # GPro Copilot for Windows
 
-为 **Redmi G Pro 27U 2026** 打造的 Windows 原生桌面控制工具，移植自 macOS 开源项目 [silence1422/GProCopilot](https://github.com/silence1422/GProCopilot)（MIT License）。
+![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)
+![python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
+![ui](https://img.shields.io/badge/UI-PyQt6-41CD52)
+![protocol](https://img.shields.io/badge/agent%20protocol-v3%20%C2%B7%20TCP%2039876-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
 
-**直接复用官方显示器端 Agent（`silence1422/GProCopilotAgent`）与协议 v3**，两端完全互通：同一个显示器、同一份凭据，Mac 与 Windows 可交替控制。
+**Redmi G Pro 27U 2026** 显示器的 Windows 原生桌面控制端（Python / PyQt6），移植自 macOS 开源项目 [silence1422/GProCopilot](https://github.com/silence1422/GProCopilot)。
+
+- **一个程序管完全部设置**：亮度、对比度、音量、画面模式、色彩与控光、信号源、声音与均衡器、游戏增强（准星 / 320Hz / FreeSync）、氛围灯，以及场景预设和定时任务。
+- **与官方显示器端 Agent 完全互通**：复用 [silence1422/GProCopilotAgent](https://github.com/silence1422/GProCopilotAgent) 的协议 v3（局域网 TCP 39876，JSON Lines + HMAC-SHA256 认证），同一台显示器、同一份凭据，Mac 与 Windows 可以交替控制。
+- **内置 Agent 自动安装与配对**：首次配对自动下载 adb 与 Agent APK、安装、启动服务并交换随机密钥，**不需要单独安装显示器端应用**。
+- **日常控制不依赖 adb**：配对完成后即可关闭显示器 ADB 调试，全部走局域网 TCP；只有信号源切换被系统拦截时才临时降级到无线 ADB。
+
+## 界面预览
+
+| 概览（浅色） | 自动化 · 时间线与任务卡片 |
+| --- | --- |
+| ![概览](docs/screenshots/overview.png) | ![自动化](docs/screenshots/automation.png) |
+| **悬浮球快捷面板** | **游戏** |
+| ![悬浮球面板](docs/screenshots/panel.png) | ![游戏](docs/screenshots/game.png) |
+
+**概览（深色主题）**
+
+![深色概览](docs/screenshots/overview-dark.png)
+
+## 功能一览
+
+| 页面 | 内容 |
+| --- | --- |
+| **概览** | 外接显示器亮度 / 音量 / 静音 / 对比度、显示模式（标准 / 电影 / 游戏及 HDR 档位）、色彩、画面优化、信号源、标准设置（自动调光、HDR 控光联动、USB-C 专业设置）、快捷设置；顶部出现「临时手动调整」提示条时可一键恢复自动化预设 |
+| **场景预设** | AI 推荐设置（输入场景或点快捷场景生成整组参数，可一键套用 / 存为预设，存预设时可含当前声音 / 氛围灯配置）、场景预设列表与详情（应用 / 修改 / 删除，高亮差异项）、手动调整、Windows HDR 输出开关及自动切换开关、亮暗控光、色彩、清晰度与专业画质 |
+| **声音** | 基础音频、音效模式、DAP 声场增强、5 段均衡器（120 Hz – 10 kHz，可重置） |
+| **游戏** | 独立手动场景：游戏子模式、准星样式 / 动态准星 / 狙击镜（下拉框）、320Hz 与 FreeSync 联动、屏幕辅助（FPS 计数、秒表、定时器） |
+| **氛围灯** | 炫彩灯模式、亮度挡位、照明色温、纯色颜色，按模式自动置灰不可用项，实时渐变预览 |
+| **自动化** | 0–24h 时间线总览（全部启用任务、当前时间指针、冲突高亮），时间线下方任务卡片（生效中深蓝卡片，其余白底卡片），时间段定时任务（自动排序、冲突校验、启用 / 编辑 / 删除），预设与定时任务自动切换 Windows HDR 并回读信号域 |
+| **设置** | 显示模式（自动识别 / 笔记本 / 台式机）、显示器与连接（重命名、搜索、配对、多设备列表）、设备信息、外观与启动、配置备份（导出 / 导入 JSON，不含配对凭据）、运行日志（实时查看 + 导出） |
+
+其他特性：
+
+- **悬浮球快捷控制**：屏幕常驻蓝色悬浮球，悬停即展开控制面板，可拖动、右键固定；面板自上而下为 **Windows HDR 开关（置顶）**、画面模式快捷选择、亮度（笔记本含「跟随 / 独立」）、对比度、音量与静音、等宽信号源胶囊（HDMI / DP / USB-C 独立端口图标）、打开主窗口。
+- **统一界面风格**：浅色 / 深色两套主题（可跟随系统），卡片标题带图标块、扁平无边框胶囊按钮（含悬停 / 按压 / 选中 / 禁用四态）、白色圆钮滑杆、自绘 24 网格线条图标（`ui/icons.py`，不依赖系统字体符号）、冷蓝渐变自绘背景。
+- **系统集成**：托盘常驻（切源、静音、刷新、呼出悬浮球）、单实例运行、开机自启、DPAPI 加密保存配对凭据（仅当前 Windows 用户可解密）、按天轮转日志（`%APPDATA%\GProCopilotWin\logs\`，保留 7 天）。
+- **可靠写入**：所有写入走「协议 → 固件约束 → 回读确认」闭环；连续拖动防抖合并；本地写入保护窗口防止旧状态回弹；场景预设 / AI 推荐套用后自动回读逐项核对，不一致自动补写重试并记录日志。
+
+## Agent 自动安装与首次配对
+
+**有，本程序已内置完整的 Agent 自动安装能力**（`core/provisioning.py`），因此仓库里不包含显示器端 Agent 源码或 APK，**也不需要另外上传 / 安装 Agent 项目**：
+
+1. 在设置页点「搜索显示器」→ 局域网扫描 5555 端口，识别主机型号与 Android 版本，只把 Android 11+（API 30+）的设备列为候选（如 `xiaomi MiTV-MFFU1`），旧 Android 电视 / 机顶盒自动忽略。
+2. 本机找不到 `adb` 时，自动从 Google 官方下载 `platform-tools` 并缓存到 `%APPDATA%\GProCopilotWin\runtime\`。
+3. 自动从上游 [GProCopilotAgent Releases](https://github.com/silence1422/GProCopilotAgent/releases) 下载 `GProCopilotAgent.apk`，并用同目录的 `.apk.sha256` 校验完整性。
+4. 通过无线 ADB 安装并启动 Agent 服务，写入一次性配对文件、交换随机 256 位令牌，令牌用 DPAPI 加密后保存。
+5. 之后日常控制走 TCP 39876；需要时可在设置页「清除配对 / 重新配对」。
+
+配对前需在显示器上准备：
+
+1. 显示器与电脑连同一 Wi-Fi（路由器不要开启 AP 隔离）。
+2. **设置 → 关于 → 产品型号**，用遥控器确认键连点 **7 次** 开启开发者模式。
+3. **设置 → 账号与安全 → ADB 调试** 设为 **允许**。
+4. 搜索并点击「首次配对」，显示器弹出 ADB 授权提示时点「允许」（建议勾选「始终允许」）。
 
 ## 快速开始
 
-### 方式一：直接运行打包程序
-双击 `dist/GProCopilotWin.exe` 即可，无需安装 Python 或 adb。
+### 直接运行打包版（Windows）
 
-### 方式二：从源码运行
+```powershell
+python -m PyInstaller --noconfirm GProCopilotWin.spec   # 生成 dist/GProCopilotWin.exe（单文件，无需 Python / adb）
+```
+
+也可以直接使用 `启动.bat`（优先运行 `dist\GProCopilotWin.exe`，否则 `python main.py`）。
+
+### 从源码运行
+
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # PyQt6、pywin32
 python main.py
 ```
 
-### 首次连接配对（只需一次）
-1. 显示器连上 Wi-Fi，与电脑处于同一局域网（路由器勿开 AP 隔离）。
-2. 显示器 **设置 → 关于 → 产品型号**，用遥控器确认键连点 **7 次**开启开发者模式。
-3. **设置 → 账号与安全 → ADB 调试** 设为 **允许**。
-4. 打开本程序 → **设置 → 搜索显示器**，选中后点 **首次配对 / 重新配对**。
-5. 显示器弹出 ADB 授权提示时点 **允许（建议勾选始终允许）**。
-6. 程序自动下载 adb 与 Agent APK、安装、授权、交换随机密钥。
-
-配对完成后，**可关闭显示器 ADB 调试**，日常控制全部走局域网 TCP 39876，不需要 adb；仅当信号源切换被 Android 后台启动限制拦截时，程序会自动临时通过无线 ADB 下发切源指令。
+数据目录：`%APPDATA%\GProCopilotWin\`（`devices.dat` 配对凭据、场景预设与定时任务、`logs\` 日志、`runtime\` adb / APK 缓存）。
 
 ### 笔记本 / 台式机显示模式
-设置页「显示模式」可设为 **自动识别 / 笔记本（有内置屏）/ 台式机（仅外接）**，默认自动识别（检测内置显示设备与电池/翻盖）。
-- 台式机模式：悬浮球面板仅显示外接显示器背光，不出现笔记本专属控件；
-- 笔记本模式：悬浮球面板显示「跟随 / 独立」分段与内建屏亮度滑块（通过 WMI 调节）。
 
-### 悬浮球快捷控制
-程序启动后屏幕右侧常驻一个蓝色**悬浮球**（显示器图标 + 连接状态点）。**鼠标悬停** 0.16 秒即展开快捷控制面板，移开鼠标自动收起；点击悬浮球可展开/收起，按住拖动到任意位置（自动约束在屏幕可用区域内），右键可「固定打开 / 打开主窗口 / 打开设备设置 / 隐藏悬浮球」。侧栏底部 **◫** 图标与托盘菜单「悬浮球快捷控制」（双击托盘图标）可切换悬浮球显示。面板按 DAILY CONTROL 样图重做，自上而下为：**Windows HDR 开关（置顶，含状态与回读）**、**画面模式快捷选择（按 SDR / HDR 信号域显示对应三档，选中/悬停/按压/禁用态完整）**、外部/内建屏亮度（笔记本含「跟随 / 独立」胶囊分段）、**对比度**、音量与静音、信号源等宽胶囊按钮（按端口区分 HDMI / DP / USB-C 图标，选中蓝底白字白图标）、打开主窗口。
+设置页「显示模式」可设为「自动识别 / 笔记本 / 台式机」（默认自动检测内置屏与电池 / 翻盖）：
 
-## 功能
-
-| 页面 | 内容 |
-|---|---|
-| 概览 | 亮度与音量（外接显示器背光、音量、静音、对比度）、显示模式、色彩设置、画面优化、信号源、**标准设置（适用所有场景：自动调整亮度、自动切换 HDR、精密控光目标、USB-C 专业设置）**、快捷设置；顶部临时手动调整提示条（可一键恢复自动化预设） |
-| 场景预设 | **AI 推荐设置**（输入场景或点快捷场景，生成整组参数、使用建议并一键套用 / 存为预设，可自动切换 HDR；存为预设时可勾选同时应用当前声音/氛围灯配置）、**场景预设列表 + 详情**（选中即展示画面/声音/氛围灯参数，未包含项标注不应用，显示与当前一致 / 差异项，支持 应用 / 修改 / 删除，修改可改全部关键字段）、手动调整（仅当前生效，不写入预设）、模式（含 **Windows HDR 输出开关**、**预设与定时任务自动切换 HDR** 开关及系统状态胶囊）、亮暗与控光、色彩（含自定义 RGB 增益）、清晰度与专业画质 |
-| 声音 | 基础音频、音效增强、5 段均衡器（120 Hz–10 kHz，可重置） |
-| 游戏 | 独立手动场景：游戏子模式、准星（准星样式为下拉框）、竞技显示（320Hz 与 FreeSync 联动）、屏幕辅助 |
-| 氛围灯 | 炫彩灯模式/亮度挡位/照明色温/纯色颜色，按模式自动置灰不可用项，实时渐变预览 |
-| 自动化 | **0–24h 时间线总览（全部启用任务、完整起止时间、当前时间指针、冲突高亮）+ 时间线下方任务卡片（启用任务全部列出：生效中为深蓝底白字卡片，其余为白底卡片，写明预设名、起止时间、模式与冲突/生效状态）**、时间段定时任务（自动按开始时间排序、冲突校验拦截、新增 / 编辑 / 开关 / 删除确认，含离开窗口恢复原方案）、**管理场景预设入口**、**预设/定时任务自动切换 Windows HDR 并回读显示器信号域**、HDR/SDR 精密控光联动 |
-| 设置 | 显示模式（自动识别/笔记本/台式机）、显示器与连接（**显示器重命名**、地址、搜索/重新配对/重新连接/清除配对、多设备列表）、设备信息、外观与启动、**配置备份（导出/导入配置，不含配对凭据）**、运行日志（实时显示 + 导出） |
-
-界面按 Mac 版 GPro Copilot 的页面与卡片分组重做：侧栏蓝色显示器图标 +「G Pro 27U 2026 / 4K Mini LED Monitor」，`QStackedWidget` 单页切换，宽窗口双列瀑布流，弹窗与悬浮球面板统一 Apple 风格。
-
-界面细节：
-- **整体风格（参考样图）**：更紧凑的间距与字号（页面标题 22px、卡片标题 14px 加粗、正文 13px、说明 11px），卡片圆角 16px、卡片标题带淡蓝底小图标块，侧栏按「画面 / 自动化 / 设置」分组小标题并采用实底蓝色应用图标，主按钮/胶囊按钮/分段按钮统一无边框填充样式，滑杆为 6px 轨道 + 蓝填充 + 白色圆形滑钮，深浅主题各有一套配色。
-- **胶囊选择按钮（参考信号源样图）**：信号源与分段/网格选择按钮统一为 12px 圆角胶囊（高 36px），容器内严格等宽（按可用宽度均分，余数最多差 1px）；图标 + 文字，未选中为浅色底深灰字、选中为强调色实底白字白图标，含悬停/按压/选中/禁用四态。信号源按端口区分图标：HDMI 1/2 为梯形接口、DP 为右上切角矩形、USB-C 为跑道形。
-- **统一线条图标**（`ui/icons.py`）：全部在 24×24 网格自绘，覆盖侧栏导航、悬浮球与面板、卡片标题、游戏子模式、信号源端口、设置操作按钮与对话框，选中态自动切换到强调色，不依赖系统字体符号。
-- **侧栏底部状态卡**：顶部细分隔线 + 连接圆点 + 状态文字 + 悬浮球 / 刷新图标按钮，第二行显示显示器名称与显示模式（过长自动省略，悬停看完整内容）；点击状态区进入设置页。
-- **自绘开关与下拉框**：iOS 风格滑钮（38×22，鼠标点击 140ms 滑动，键盘 / 程序同步直接到位），下拉框为无边框填充胶囊 + 右侧自绘 V 形箭头并按最长选项自适应宽度，中文选项不再截断。
-- **页面背景透明**：滚动视口与页面宿主透明，深浅主题都完整透出窗口自绘的冷蓝渐变背景。
-
-## 系统集成
-- **不透明自绘渐变背景**（Mac 版冷蓝色相），自动跟随系统深/浅色，也可在设置页手动指定主题；避免 Windows DWM 透明合成造成的残影与页面叠加
-- 系统托盘常驻，右键菜单可切源、静音、刷新、呼出悬浮球
-- DPAPI 加密保存配对凭据（仅当前 Windows 用户可解密）
-- 单实例运行、开机自启
-- **信号源真实切换**：先走 Agent 快路径并回读 `mitv.tvplayer.hdmi.last.source`，未生效时自动降级无线 ADB `am start`，以回读为准，绝不乐观改写状态
-- **恢复出厂默认**：调用显示器自身 `g_fusion_picture__pic_reset_def_bypicmode` JNI 键，按当前画面模式恢复 OSD 出厂参数
-- **命令防抖与串行队列**：连续拖动滑块合并为一次下发，避免请求风暴与乱序；本地写入保护窗口防止旧状态推送把滑块回弹
-- **持久化日志**：`%APPDATA%\GProCopilotWin\logs\GProCopilotWin-YYYYMMDD.log`（按天轮转，保留 7 天），设置页可实时查看与导出
-- 后台线程经信号桥接入 GUI 主线程，杜绝跨线程控件操作
+- 台式机：仅控制外接显示器背光，不显示笔记本专属控件；
+- 笔记本：悬浮面板出现「跟随 / 独立」分段与内建屏亮度滑杆（WMI 调节）。
 
 ## 架构
 
 ```
 GProCopilotWin
+├─ main.py                 入口：单实例锁、主窗口、托盘、悬浮球
 ├─ core/
-│  ├─ protocol.py      协议 v3：TCP JSON Lines + HMAC-SHA256 挑战响应
-│  ├─ credentials.py   Windows DPAPI 凭据（多设备）/ 设置存储
-│  ├─ logging.py       线程安全日志：内存缓冲 + 按天轮转磁盘文件
-│  ├─ session.py       多显示器会话管理、同步开关与广播
-│  ├─ display_mode.py  自动识别笔记本（内置屏）/ 台式机模式
-│  ├─ catalog.py       固件契约：选项、UI↔MTK 映射、SDR↔HDR 模式映射、批量读取键
-│  ├─ snapshot.py      状态快照与 Settings/JNI 编解码
-│  ├─ recommend.py     AI 推荐设置：本地场景语义解析 → 整组参数 + 推荐理由
-│  ├─ pipeline.py      控制管线：刷新、写入、VRR 联动、音效、统一套用通道（顺序写入 + 回读逐项校验与重试）、出厂还原
-│  ├─ provisioning.py  局域网扫描、adb 部署、首次配对
-│  ├─ config_io.py     配置导入导出（场景预设 / 定时任务 / 偏好设置，不含配对凭据）
-│  └─ automation.py    场景预设、时间段规则调度、临时手动层、HDR 控光联动
+│  ├─ protocol.py          协议 v3：TCP JSON Lines、HMAC-SHA256 挑战响应
+│  ├─ credentials.py       Windows DPAPI 凭据（多设备）/ 设置存储
+│  ├─ logging.py           线程安全日志：内存缓冲 + 按天轮转文件
+│  ├─ session.py           多显示器会话管理、同步开关与广播
+│  ├─ display_mode.py      自动识别笔记本 / 台式机模式
+│  ├─ catalog.py           固件契约：选项、UI↔MTK 映射、SDR↔HDR 模式映射
+│  ├─ snapshot.py          状态快照与 setting / JNI 编解码
+│  ├─ provisioning.py      局域网扫描、adb / Agent APK 自动下载安装、配对
+│  ├─ pipeline.py          控制管线：刷新、写入、VRR 联动、统一套用通道与回读重试、出厂还原
+│  ├─ recommend.py         本地场景语义引擎：生成整组画质参数与说明
+│  ├─ automation.py        场景预设、时间段调度、临时手动层、HDR 控光联动
+│  ├─ windows_hdr.py       Windows HDR 输出切换（DisplayConfig）
+│  └─ config_io.py         配置导入导出（不含配对凭据）
 ├─ ui/
-│  ├─ theme.py         配色 / 自绘渐变背景 / QSS 主题（按钮、焦点、弹出菜单、提示）
-│  ├─ icons.py         统一线条图标（24 网格自绘 + 多分辨率 QIcon 生成）
-│  ├─ widgets.py       Mac 版设计系统组件：卡片、滑块、选择器、自绘开关 / 下拉框、时间轴、自绘显示器图标
-│  ├─ dialogs.py       Apple 风格圆角模态弹窗与删除确认弹窗
-│  ├─ quick_panel.py   悬浮球 + 悬停展开的快捷控制面板（画面模式快捷选择、亮度跟随/独立、音量、信号源）
-│  ├─ window.py        主窗口与各功能页、信号桥、命令队列
-│  ├─ tray.py          系统托盘
-│  └─ hud.py           顶部胶囊提示
-└─ tests/
-   ├─ test_protocol.py 本地模拟 Agent 协议自测
-   └─ test_full.py     全功能验证（控件/防抖/滚动条/氛围灯置灰/时间段/推荐配置/出厂还原/浮窗/粘包/日志/自动化崩溃/删除按钮/AI 推荐/Windows HDR 联动/数值域与回读校验/场景预设详情/标准设置/临时手动层/导入导出/侧栏状态卡/显示器重命名/开关与下拉框/深浅主题背景/悬浮球悬停展开/时间线下方任务卡片/面板对比度/HDR 置顶与画面模式完整按钮样式）
+│  ├─ theme.py             调色板 / 自绘渐变背景 / QSS 主题
+│  ├─ icons.py             统一线条图标（24 网格自绘 + 多分辨率 QIcon）
+│  ├─ widgets.py           卡片、滑杆、选择器、自绘开关 / 下拉框、时间线等组件
+│  ├─ dialogs.py           Apple 风格圆角模态弹窗与删除确认
+│  ├─ quick_panel.py       悬浮球 + 悬停展开的快捷控制面板
+│  ├─ window.py            主窗口与各功能页、信号桥、命令队列
+│  ├─ tray.py              系统托盘
+│  └─ hud.py               顶部胶囊提示
+├─ tests/
+│  ├─ test_protocol.py     本地模拟 Agent 协议自测
+│  └─ test_full.py         全功能验证（双屏模拟 Agent）
+├─ docs/
+│  ├─ screenshots/         界面截图
+│  └─ 设计方案.md           详细设计与各轮改动记录
+└─ assets/                 应用图标
 ```
 
 ## 自测
+
 ```bash
-PYTHONPATH=. python tests/test_protocol.py
+python tests/test_protocol.py
 python tests/test_full.py
 ```
-`test_full.py` 使用临时 APPDATA 与两台本地模拟 Agent，不触碰真实凭据与显示器。
 
-## 致谢与许可
-- 原项目：[silence1422/GProCopilot](https://github.com/silence1422/GProCopilot)（MIT）
-- 显示器端：[silence1422/GProCopilotAgent](https://github.com/silence1422/GProCopilotAgent)（MIT）
-- 底层思路来源：[YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)（MIT）
-- 本 Windows 移植版遵循 MIT License，与 Redmi / 小米官方无关。仅限个人设备与可信局域网使用。
+`test_full.py` 使用临时 `APPDATA` 与两台本地模拟 Agent，不触碰真实凭据和显示器；覆盖协议、双屏同步、控件映射、防抖、防回弹、自动化调度、导入导出、悬浮球面板、Windows HDR / 画面模式联动等。
+
+## 参考项目与致谢
+
+本项目的设计、数值契约与部分流程借鉴自以下开源项目（均为 MIT License，点击链接可查看原仓库）：
+
+| 项目 | 链接 | 借鉴内容 |
+| --- | --- | --- |
+| **GProCopilot**（macOS / SwiftUI 原版） | [silence1422/GProCopilot](https://github.com/silence1422/GProCopilot) | 信息架构、页面分组与 Apple 风格界面；固件选项与数值契约（`ControlOptionCatalog` / `MonitorHardwareSpec` → `core/catalog.py`）；状态快照与编解码（`MonitorSnapshot` / `MonitorCodec` → `core/snapshot.py`）；配对流程（`AdbProvisioner` → `core/provisioning.py`）；场景预设与定时任务模型 |
+| **GProCopilotAgent**（显示器端 Android Agent） | [silence1422/GProCopilotAgent](https://github.com/silence1422/GProCopilotAgent) | 协议 v3 与全部命令 / JNI 键定义（`core/protocol.py` 与之完全兼容）；本程序首次配对时自动下载其 Release APK 并复用其服务，**不需要单独上传此项目** |
+| **Mimonitor_Toolbox**（Windows / ADB） | [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox) | Windows 端控制思路与真机固件经验：写入时序（FreeSync / VRR 最先写，再写画面模式与参数，`core/pipeline.py`）、信号源切换的无线 ADB 降级方案、氛围灯模式映射 |
+
+此外：界面与控件参考了用户提供的设计样图；所有线条图标在 `ui/icons.py` 中自绘；界面交互参考 Apple Human Interface Guidelines 的动效与可访问性原则。运行依赖 [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) 与 [pywin32](https://github.com/mhammond/pywin32)。
 
 ## 已知限制
-- 已在 Redmi G Pro 27U 2026（Android 14 / HyperOS 3，`OS3.0.120.0.UFFMAMN`）上实测连接、状态读取、滑块控制与界面渲染；若某项控制无效请核对显示器固件版本并导出运行日志。
-- 已通过两台模拟 Agent 完整验证协议与多会话逻辑；实际使用场景为单台实体显示器直连
-- 首次配对需无线 ADB；小米后续固件可能限制该行为。「搜索显示器」会读取各主机型号与 Android 版本，只把 Android 11+ 的设备（如 xiaomi MiTV-MFFU1）列为可配对候选并自动选中，旧 Android 电视/机顶盒（如 Sharp AQUOS · Android 4.2）会被忽略并注明原因；配对前还会再次校验系统版本，避免装错设备
-- 部分控件随输入源、HDR 状态或固件能力动态启用；笔记本内建屏亮度依赖 WMI，个别机型可能不支持
-- AI 推荐设置为本地场景语义引擎（规则解析），不联网、不需要 API Key；开启「预设与定时任务自动切换 HDR」且系统支持 Windows HDR 时，跨 HDR/SDR 的推荐/预设/定时任务会自动切换 Windows HDR 并回读显示器信号域后再写入；该开关关闭或系统不支持时，仍弹窗提示并禁止生成跨域预设、套用及添加定时任务
-- **Windows HDR 输出**依赖 Windows 11 24H2+ 的 DisplayConfig 接口与交互式桌面会话：远程/无桌面会话、锁屏状态下会报「没有权限访问当前桌面会话」，此时显示页与悬浮球面板开关显示「不支持 / 不可用」，可改在 Windows 设置或显示器 OSD 手动切换；切换后程序每 5 秒轮询一次自动同步状态
-- 定时任务时段内（概览/悬浮球面板/游戏页/场景预设页的手动调整）视为**一次性临时调整**：轮询只记录偏差、不自动回弹；点击概览顶部「恢复自动化预设」、退出/重启程序、显示器重连、切换任务或离开任务时段后，按自动化预设还原。重叠时间段禁止保存/启用，历史已存在的冲突任务会标记「时间冲突」并按开始时间较早者生效
-- 套用场景预设 / AI 推荐后会自动回读逐项核对；若个别参数在固件中未能对齐，会自动补写重试一次并在日志中列出字段（期望值 / 实际值），仍不一致时以日志为准
-- 「配置备份」导出的 JSON 仅含场景预设、定时任务与偏好设置，不包含显示器配对凭据；换机后仍需重新配对显示器。显示器重命名保存在本机 DPAPI 凭据文件中，不随配置导出；名称最长 24 个字符，侧栏过长时自动省略并在悬停提示中显示全名
-- 设计与审查文档见 `docs/设计方案.md`
+
+- 已在 Redmi G Pro 27U 2026（Android 14 / HyperOS 3，`OS3.0.120.0.UFFMAMN`）上实测连接、状态读取、滑块控制与界面渲染；固件更新后个别控件可能变化，可导出运行日志排查。
+- 首次配对依赖无线 ADB，小米后续固件可能限制该行为；配对前会校验设备 Android 版本，避免把 Agent 装到旧电视 / 机顶盒上。
+- AI 推荐设置为本地规则语义引擎，不联网、不需要 API Key。
+- Windows HDR 输出切换依赖 Windows 11 24H2+ 的 DisplayConfig 与交互式桌面会话；远程桌面、锁屏等场景可能不可用，可改在系统设置或显示器 OSD 切换。
+- 定时任务时段内通过概览 / 悬浮球 / 游戏页 / 场景预设页做的手动调整视为一次性临时调整，轮询不自动回弹；点击「恢复自动化预设」、退出 / 重启、重连、切换任务或离开时段后按自动化预设还原。
+- 笔记本内建屏亮度依赖 WMI，个别机型可能不支持；配置备份不含配对凭据与显示器自定义名称。
+
+## 许可与声明
+
+- 本项目以 [MIT License](LICENSE) 开源；上游 GProCopilot / GProCopilotAgent（Copyright © 2026 silenceLee，MIT）的版权声明已保留在 `LICENSE` 中。
+- 本项目为个人开发，与小米 / Redmi 官方无关；仅限用于个人设备与可信局域网。通过 ADB / JNI 修改显示器设置存在固件风险，请自行评估。
+- 界面依赖 PyQt6（GPL v3 / 商业双许可），再分发时请遵守其许可条款。
