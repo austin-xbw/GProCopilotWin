@@ -21,3 +21,6 @@ exe_final.png
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# 第三方可选的 MTK 直写工具（仅关画面功能需要，不随仓库分发）
+assets/runtime/MtkDirectTool.jar

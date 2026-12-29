@@ -450,6 +450,62 @@ def build_qss(dark: bool) -> str:
         border-color: {c['subtle']};
         color: {c['muted']};
     }}
+    /* ── 胶囊步进器（ControlSpin） ─────────────────────────────────── */
+    QFrame#Stepper {{
+        background: {c['control']};
+        border: 1px solid transparent;
+        border-radius: 17px;
+    }}
+    QFrame#Stepper[focused="true"] {{
+        border-color: {c['accent']};
+    }}
+    QFrame#Stepper:disabled {{
+        background: {c['subtle']};
+    }}
+    QPushButton#StepperBtn {{
+        background: transparent;
+        border: none;
+        border-radius: 15px;
+        padding: 0;
+        min-height: 0;
+        min-width: 0;
+        color: {c['sub']};
+        font-family: "Segoe UI", sans-serif;
+        font-size: 16px;
+        font-weight: 600;
+    }}
+    QPushButton#StepperBtn:hover {{
+        background: {c['control_hover']};
+        color: {c['text']};
+    }}
+    QPushButton#StepperBtn:pressed {{
+        background: {c['selection']};
+        color: {c['accent']};
+    }}
+    QPushButton#StepperBtn:disabled {{
+        background: transparent;
+        color: {c['muted']};
+    }}
+    QSpinBox#StepperSpin {{
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        padding: 0;
+        min-height: 0;
+        color: {c['text']};
+        font-size: 13px;
+        font-weight: 600;
+        selection-background-color: {c['accent']};
+        selection-color: {c['accent_text']};
+    }}
+    QSpinBox#StepperSpin:hover, QSpinBox#StepperSpin:focus {{
+        background: transparent;
+        border: none;
+    }}
+    QSpinBox#StepperSpin:disabled {{
+        background: transparent;
+        color: {c['muted']};
+    }}
     QPushButton:disabled {{
         background: {c['subtle']};
         border-color: {c['subtle']};

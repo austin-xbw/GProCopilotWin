@@ -25,12 +25,13 @@ EXPORT_SETTING_KEYS = (
     "display_mode", "auto_switch_windows_hdr", "hdr_dimming_link",
     "hdr_dimming_level", "sdr_dimming_level", "sync_displays",
     "sync_vrr_switches", "active_profile_name",
+    "screen_off_auto_wake", "screen_off_auto_minutes",
 )
 _INT_SETTING_KEYS = {"hdr_dimming_level", "sdr_dimming_level"}
 _BOOL_SETTING_KEYS = {
     "minimize_to_tray", "autostart", "restore_on_connect",
     "auto_switch_windows_hdr", "hdr_dimming_link", "sync_displays",
-    "sync_vrr_switches",
+    "sync_vrr_switches", "screen_off_auto_wake",
 }
 _ENUM_SETTING_KEYS = {
     "theme": {"system", "light", "dark"},
@@ -159,6 +160,9 @@ def _clean_settings(raw: dict[str, Any]) -> dict[str, Any]:
                 out[key] = val
         elif key in _INT_SETTING_KEYS:
             if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 4:
+                out[key] = val
+        elif key == "screen_off_auto_minutes":
+            if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 1440:
                 out[key] = val
         elif key in _ENUM_SETTING_KEYS:
             if isinstance(val, str) and val in _ENUM_SETTING_KEYS[key]:

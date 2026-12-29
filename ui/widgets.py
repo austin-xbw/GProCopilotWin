@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -592,6 +593,111 @@ class ControlPicker(QWidget):
         super().setEnabled(enabled)
         self.title_label.setEnabled(enabled)
         self.combo.setEnabled(enabled)
+
+
+class ControlSpin(QWidget):
+    """Mac 风步进控件：左侧标题（可带副标题），右侧胶囊步进器「− 数值 ＋」，支持直接输入。"""
+
+    valueChanged = pyqtSignal(int)
+
+    def __init__(self, title: str, minimum: int = 0, maximum: int = 1440,
+                 value: int = 0, suffix: str = " 分钟", special_zero: str = "",
+                 subtitle: str = "", parent=None):
+        super().__init__(parent)
+        self.minimum, self.maximum = minimum, maximum
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        t = QLabel(title)
+        t.setObjectName("ControlLabel")
+        self.title_label = t
+        left.addWidget(t)
+        if subtitle:
+            left.addWidget(Helper(subtitle))
+        lay.addLayout(left, 1)
+
+        # 胶囊步进器：− 数值 ＋ 共用一块圆角底，视觉上是一个整体
+        self.stepper = QFrame()
+        self.stepper.setObjectName("Stepper")
+        self.stepper.setFixedHeight(34)
+        row = QHBoxLayout(self.stepper)
+        row.setContentsMargins(2, 2, 2, 2)
+        row.setSpacing(0)
+        self.btn_minus = QPushButton("−")
+        self.btn_plus = QPushButton("+")
+        for b in (self.btn_minus, self.btn_plus):
+            b.setObjectName("StepperBtn")
+            b.setFixedSize(30, 30)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(400)
+            b.setAutoRepeatInterval(60)
+        self.btn_minus.setToolTip("减少 1 分钟")
+        self.btn_plus.setToolTip("增加 1 分钟")
+        self.spin = QSpinBox()
+        self.spin.setObjectName("StepperSpin")
+        self.spin.setRange(minimum, maximum)
+        self.spin.setValue(max(minimum, min(maximum, int(value))))
+        self.spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spin.setFixedWidth(96)
+        if suffix:
+            self.spin.setSuffix(suffix)
+        if special_zero and minimum == 0:
+            self.spin.setSpecialValueText(special_zero)
+        self.spin.installEventFilter(self)
+        row.addWidget(self.btn_minus)
+        row.addWidget(self.spin)
+        row.addWidget(self.btn_plus)
+        lay.addWidget(self.stepper, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.spin.valueChanged.connect(self._on_changed)
+        self.btn_minus.clicked.connect(lambda: self.spin.setValue(self.spin.value() - 1))
+        self.btn_plus.clicked.connect(lambda: self.spin.setValue(self.spin.value() + 1))
+        self._sync_buttons()
+
+    def eventFilter(self, obj, event) -> bool:
+        # 输入框获得 / 失去焦点时，给整个胶囊切换蓝色描边
+        if obj is self.spin and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            focused = event.type() == QEvent.Type.FocusIn
+            self.stepper.setProperty("focused", focused)
+            self.stepper.style().unpolish(self.stepper)
+            self.stepper.style().polish(self.stepper)
+        return super().eventFilter(obj, event)
+
+    def _on_changed(self, val: int) -> None:
+        self._sync_buttons()
+        _touch(self)
+        self.valueChanged.emit(val)
+
+    def _sync_buttons(self) -> None:
+        v = self.spin.value()
+        self.btn_minus.setEnabled(v > self.minimum)
+        self.btn_plus.setEnabled(v < self.maximum)
+
+    def value(self) -> int:
+        return int(self.spin.value())
+
+    def set_value(self, val: int | None) -> None:
+        if val is None:
+            return
+        v = max(self.minimum, min(self.maximum, int(val)))
+        if self.spin.value() == v:
+            self._sync_buttons()
+            return
+        self.spin.blockSignals(True)
+        self.spin.setValue(v)
+        self.spin.blockSignals(False)
+        self._sync_buttons()
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(enabled)
+        self.title_label.setEnabled(enabled)
+        self.spin.setEnabled(enabled)
+        self.btn_minus.setEnabled(enabled and self.spin.value() > self.minimum)
+        self.btn_plus.setEnabled(enabled and self.spin.value() < self.maximum)
 
 
 class ControlToggle(QWidget):

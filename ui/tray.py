@@ -71,6 +71,13 @@ class TrayIcon(QSystemTrayIcon):
         menu.addAction(self.act_mute)
         menu.addSeparator()
 
+        self.act_screen_off = QAction("仅关画面（假熄屏）", menu)
+        self.act_screen_off.setCheckable(True)
+        self.act_screen_off.setEnabled(False)
+        self.act_screen_off.triggered.connect(self._toggle_screen_off)
+        menu.addAction(self.act_screen_off)
+        menu.addSeparator()
+
         self.act_quit = QAction("退出", menu)
         self.act_quit.triggered.connect(self._quit)
         menu.addAction(self.act_quit)
@@ -83,7 +90,8 @@ class TrayIcon(QSystemTrayIcon):
             else:
                 self._open()
         elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self._toggle_quick()
+            # 双击托盘图标与单击一致：打开 / 还原主窗口，不再切换悬浮球显隐
+            self._open()
 
     def _toggle_quick(self) -> None:
         if hasattr(self.window, "quick_panel"):
@@ -102,6 +110,9 @@ class TrayIcon(QSystemTrayIcon):
             self.window._command(
                 lambda: self.window.manager.broadcast(
                     lambda c, x=want: c.set_muted(x)), "tray_mute", 0)
+
+    def _toggle_screen_off(self, checked: bool = False) -> None:
+        self.window.toggle_screen_off(bool(checked), source="托盘")
 
     def _quit(self) -> None:
         self.window._tray = None

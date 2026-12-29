@@ -1967,6 +1967,593 @@ def main():
         _PROTO.HEARTBEAT_INTERVAL, _PROTO.HEARTBEAT_TIMEOUT = _old_hb
         DisplayManager.RECONNECT_BACKOFF = _old_backoff
 
+    print("\n=== 19. 仅关画面（假熄屏）：面板断光、Android / Wi‑Fi / Agent 保持在线 ===")
+    from core import screen_off as SCOFF
+    from ui.tray import TrayIcon
+
+    # 19.1 脚本 / TvService 命令 / logcat 解析
+    _script = SCOFF._SCRIPT_BODY.format(
+        jar=SCOFF.REMOTE_JAR_CACHE, key=SCOFF.AUDIO_ONLY_KEY)
+    check("\r" not in _script
+          and 'MtkDirectTool set "g_audio__audio only" 0 3' in _script
+          and 'MtkDirectTool set "g_audio__audio only" 1 3' in _script
+          and 'MtkDirectTool get "g_audio__audio only"' in _script,
+          "仅关画面脚本使用 LF 换行并通过 MtkDirectTool 读写 g_audio__audio only")
+    _cmd_off = SCOFF._tv_sh("off")
+    check("service call TvService 3 s16" in _cmd_off
+          and "${IFS}off" in _cmd_off and SCOFF.REMOTE_SCRIPT in _cmd_off,
+          "仅关画面经 TvService app_process 执行（命令体不含裸空格）")
+    check(SCOFF._GET_RE.search("GET g_audio__audio only = 0").group(1) == "0"
+          and SCOFF._SET_RE.search(
+              "SET g_audio__audio only to 0 (isUpdate=3), return: 0").groups() == ("0", "0"),
+          "仅关画面 logcat 结果解析正确（GET / SET 回读）")
+
+    # 19.2 set/get 流程：推送工具与脚本、写硬件、回读校验（注入 ADB 替身，不触碰真机）
+    _jar = Path(tempfile.NamedTemporaryFile(suffix=".jar", delete=False).name)
+    _jar.write_bytes(b"PK" + b"\0" * 2048)
+
+    class _FakeTvAdb:
+        def __init__(self):
+            self.value = 1
+            self.last = ""
+            self.scripts: list[bytes] = []
+            self.cmds: list[str] = []
+
+        def connect(self, host, port=5555):
+            self.host = f"{host}:{port}"
+            return True, "connected"
+
+        def run(self, args, timeout=20.0):
+            self.cmds.append(" ".join(args))
+            if "push" in args and args[-1].endswith(".sh"):
+                self.scripts.append(Path(args[-2]).read_bytes())
+            return 0, ""
+
+        def shell(self, serial, cmd, timeout=15.0):
+            self.cmds.append(cmd)
+            if "logcat -c" in cmd:
+                self.last = ""
+            elif "TvService" in cmd and "gpro_screen_off.sh" in cmd:
+                if "${IFS}off" in cmd:
+                    self.value = 0
+                    self.last = (f"MtkDirectTool: RESULT: SET {SCOFF.AUDIO_ONLY_KEY} "
+                                 f"to 0 (isUpdate=3), return: 0")
+                elif "${IFS}on" in cmd:
+                    self.value = 1
+                    self.last = (f"MtkDirectTool: RESULT: SET {SCOFF.AUDIO_ONLY_KEY} "
+                                 f"to 1 (isUpdate=3), return: 0")
+                else:
+                    self.last = (f"MtkDirectTool: RESULT: GET {SCOFF.AUDIO_ONLY_KEY} "
+                                 f"= {self.value}")
+            elif "logcat -d" in cmd:
+                return self.last
+            return ""
+
+    SCOFF.reset_cache()
+    _fr = _FakeTvAdb()
+    _ok, _st = SCOFF.get_screen_off("10.0.0.9", runner=_fr, jar=_jar)
+    check(_ok and _st == "1", f"仅关画面初始状态读取为亮屏 (got=({_ok}, {_st!r}))")
+    _ok, _msg = SCOFF.set_screen_off("10.0.0.9", True, runner=_fr, jar=_jar)
+    check(_ok and _fr.value == 0 and "仅关画面" in _msg,
+          f"仅关画面开启成功并回读硬件为 0 (got=({_ok}, {_msg!r}))")
+    check(len(_fr.scripts) == 1 and b"\r" not in _fr.scripts[0]
+          and any(" push " in f" {c} " and SCOFF.REMOTE_JAR_SD in c for c in _fr.cmds)
+          and any("TvService" in c and "cp" in c
+                  and SCOFF.REMOTE_JAR_SD in c and SCOFF.REMOTE_JAR_CACHE in c
+                  for c in _fr.cmds),
+          "首次开启时推送 MtkDirectTool.jar 与 LF 脚本到显示器并复制到 mitv.service 缓存")
+    _ok, _msg = SCOFF.set_screen_off("10.0.0.9", False, runner=_fr, jar=_jar)
+    check(_ok and _fr.value == 1 and "点亮" in _msg,
+          f"仅关画面关闭后面板点亮并回读硬件为 1 (got=({_ok}, {_msg!r}))")
+    check(sum(1 for c in _fr.cmds if " push " in f" {c} ") == 2,
+          "同一进程内同一显示器只推送一次工具与脚本（jar + sh 各一次）")
+
+    class _FailTvAdb(_FakeTvAdb):
+        def shell(self, serial, cmd, timeout=15.0):
+            _out = super().shell(serial, cmd, timeout)
+            if "TvService" in cmd and "${IFS}off" in cmd:
+                self.last = (f"MtkDirectTool: RESULT: SET {SCOFF.AUDIO_ONLY_KEY} "
+                             f"to 0 (isUpdate=3), return: -1")
+            return _out
+
+    SCOFF.reset_cache()
+    _ok, _msg = SCOFF.set_screen_off("10.0.0.7", True, runner=_FailTvAdb(), jar=_jar)
+    check(not _ok and "失败" in _msg,
+          f"硬件写入返回非 0 时上报失败 (got=({_ok}, {_msg!r}))")
+    _old_find = SCOFF.find_mtk_tool_jar
+    try:
+        SCOFF.find_mtk_tool_jar = lambda: None
+        _ok, _msg = SCOFF.set_screen_off("10.0.0.9", True, runner=_fr)
+        check(not _ok and "MtkDirectTool.jar" in _msg,
+              f"缺少 MtkDirectTool.jar 时拒绝执行并提示 (got=({_ok}, {_msg!r}))")
+    finally:
+        SCOFF.find_mtk_tool_jar = _old_find
+
+    # 19.3 自动化暂停：假熄屏期间定时套用 / 回读不执行
+    _now = time.localtime()
+    _hhmm = f"{_now.tm_hour:02d}:{_now.tm_min:02d}"
+    _p = AUTO.Profile(name="仅关画面暂停测试", schedule=_hhmm, enabled=True,
+                      values={"backlight": 50})
+    AUTO.save_profiles([_p])
+    _fired: list[str] = []
+    _orig_apply = win.automation.apply_profile
+    try:
+        win.automation.apply_profile = lambda prof, *a, **k: _fired.append(prof.name)
+        win.automation._last_fired.clear()
+        win.automation.set_screen_off_online(True)
+        win.automation._tick()
+        _paused_ok = not _fired and not win.automation._last_fired
+        win.automation.set_screen_off_online(False)
+        win.automation._tick()
+        _dl = time.monotonic() + 1.0
+        while time.monotonic() < _dl and not _fired:
+            time.sleep(0.02)
+        check(_paused_ok and bool(_fired),
+              f"仅关画面期间定时任务暂停，点亮后恢复触发 (fired={_fired})")
+    finally:
+        win.automation.apply_profile = _orig_apply
+        win.automation.set_screen_off_online(False)
+
+    # 19.4 界面接线：概览 / 悬浮球 / 托盘三入口 + 键鼠自动点亮 + 断线复位
+    _calls: list[tuple[str, bool]] = []
+    _logs_so: list[str] = []
+
+    def _fake_set_so(host, off, *, runner=None, jar=None):
+        _calls.append((host, bool(off)))
+        if off:
+            return True, "面板已关闭（仅关画面），Android / Wi‑Fi / Agent 保持在线"
+        return True, "面板已点亮"
+
+    _o_find, _o_set, _o_tick = (SCOFF.find_mtk_tool_jar, SCOFF.set_screen_off,
+                                SCOFF.last_input_tick)
+    _o_log = win.log
+    _tray_so = None
+
+    def _wait_so(cond, timeout=3.0):
+        _d = time.monotonic() + timeout
+        while time.monotonic() < _d and not cond():
+            pump(app, 0.05)
+
+    try:
+        SCOFF.find_mtk_tool_jar = lambda: _jar
+        SCOFF.set_screen_off = _fake_set_so
+        SCOFF.last_input_tick = lambda: 111
+        win.log = lambda lv, m: (_logs_so.append(m), _o_log(lv, m))[1]
+        win._update_screen_off_ui()
+        pump(app, 0.05)
+        check(win.btn_screen_off.isEnabled() and win.ov_screen_off_label.text() == "亮屏中"
+              and win.btn_screen_off.text() == "仅关画面",
+              "连接后概览页仅关画面按钮可用并显示亮屏中")
+        check(qp.screen_off_btn.isEnabled() and qp.screen_off_state.text() == "亮屏中"
+              and not qp.screen_off_btn.isChecked(),
+              "悬浮球面板同步仅关画面可用状态")
+
+        _tray_so = TrayIcon(win)
+        win.attach_tray(_tray_so)
+        check(_tray_so.act_screen_off.isCheckable() and _tray_so.act_screen_off.isEnabled()
+              and _tray_so.act_screen_off.text() == "仅关画面（假熄屏）",
+              "托盘菜单提供仅关画面（假熄屏）可勾选入口")
+
+        # 托盘开启假熄屏
+        _tray_so.act_screen_off.trigger()
+        _wait_so(lambda: win._screen_off and not win._screen_off_busy)
+        check(win._screen_off and _calls and _calls[-1][1] is True,
+              f"托盘点击仅关画面调用硬件关闭并进入假熄屏 (calls={_calls})")
+        check(win.ov_screen_off_label.text() == "已息屏 · 在线"
+              and win.btn_screen_off.text() == "点亮画面"
+              and win.automation.screen_off_online and win._screen_off_timer.isActive(),
+              "进入假熄屏后概览状态、自动化暂停与输入监听同步开启")
+        check(qp.screen_off_btn.text() == "点亮画面" and qp.screen_off_btn.isChecked()
+              and qp.screen_off_state.text() == "已息屏 · 在线"
+              and _tray_so.act_screen_off.isChecked()
+              and _tray_so.act_screen_off.text() == "点亮画面",
+              "假熄屏状态同步到悬浮球面板与托盘菜单（勾选态 / 文案）")
+
+        # 键鼠输入自动点亮
+        win._screen_off_activated_at = time.monotonic() - 5.0
+        win._screen_off_input_base = 111
+        SCOFF.last_input_tick = lambda: 222
+        win._poll_screen_off_input()
+        _wait_so(lambda: not win._screen_off and not win._screen_off_busy)
+        check(not win._screen_off and _calls[-1][1] is False
+              and win.ov_screen_off_label.text() == "亮屏中"
+              and not win._screen_off_timer.isActive()
+              and not win.automation.screen_off_online
+              and "自动点亮" in " ".join(_logs_so),
+              "假熄屏期间检测到键鼠输入自动点亮并恢复自动化")
+
+        # 悬浮球开启、概览按钮点亮
+        SCOFF.last_input_tick = lambda: 333
+        qp.screen_off_btn.click()
+        _wait_so(lambda: win._screen_off and not win._screen_off_busy)
+        check(win._screen_off and _calls[-1][1] is True,
+              "悬浮球面板点击仅关画面可进入假熄屏")
+        win.btn_screen_off.click()
+        _wait_so(lambda: not win._screen_off and not win._screen_off_busy)
+        check(not win._screen_off and _calls[-1][1] is False
+              and win.ov_screen_off_label.text() == "亮屏中",
+              "概览页点击点亮画面退出假熄屏")
+
+        # 处理中：三入口统一禁用并忽略重复点击
+        win._screen_off_busy = True
+        win._update_screen_off_ui()
+        check(not win.btn_screen_off.isEnabled() and win.btn_screen_off.text() == "处理中…"
+              and qp.screen_off_btn.text() == "处理中…" and not qp.screen_off_btn.isEnabled()
+              and not _tray_so.act_screen_off.isEnabled(),
+              "切换处理中时概览、悬浮球与托盘入口统一禁用并提示处理中")
+        _n_calls = len(_calls)
+        win.toggle_screen_off()
+        check(len(_calls) == _n_calls, "处理中重复点击被忽略")
+        win._screen_off_busy = False
+        win._update_screen_off_ui()
+
+        # 失败分支：保持亮屏并记录警告
+        def _fail_set_so(host, off, *, runner=None, jar=None):
+            _calls.append((host, bool(off)))
+            return False, "模拟硬件写入失败"
+
+        SCOFF.set_screen_off = _fail_set_so
+        win.toggle_screen_off(True)
+        _wait_so(lambda: not win._screen_off_busy)
+        pump(app, 0.1)
+        check(not win._screen_off and win.ov_screen_off_label.text() == "亮屏中"
+              and any("仅关画面开启失败" in m and "模拟硬件写入失败" in m for m in _logs_so),
+              "仅关画面失败时保持亮屏状态并记录警告")
+
+        # 缺少 jar：三入口禁用
+        SCOFF.find_mtk_tool_jar = lambda: None
+        win._update_screen_off_ui()
+        check(not win.btn_screen_off.isEnabled()
+              and "MtkDirectTool.jar" in win.btn_screen_off.toolTip()
+              and not qp.screen_off_btn.isEnabled()
+              and not _tray_so.act_screen_off.isEnabled(),
+              "缺少 MtkDirectTool.jar 时仅关画面三个入口全部禁用并给出提示")
+        SCOFF.find_mtk_tool_jar = lambda: _jar
+
+        # 连接中断：复位假熄屏状态、停止输入监听
+        win._set_screen_off_state(True)
+        _orig_conn = win.manager.connected_sessions
+        win.manager.connected_sessions = lambda: []
+        try:
+            win._on_monitor_status("连接中断")
+        finally:
+            win.manager.connected_sessions = _orig_conn
+        check(not win._screen_off and not win._screen_off_timer.isActive()
+              and not win.automation.screen_off_online
+              and win.ov_screen_off_label.text() == "未连接",
+              "连接中断时自动复位假熄屏状态并停止输入监听")
+
+        # 19.5 Raw Input：只认本地物理键鼠，远程控制（VHF / RDP 等虚拟键鼠）不点亮
+        from ui.raw_input import classify_device_name
+        check(classify_device_name(
+                  r"\\?\HID#VID_046D&PID_C547&MI_01&Col01#9&36951ce5&0&0000") is True
+              and classify_device_name(
+                  r"\\?\HID#VID_046D&PID_C338&MI_00#8&5057e5e&0&0000") is True
+              and classify_device_name(
+                  r"\\?\BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&00010000") is True,
+              "Raw Input 将本地物理 USB / 蓝牙键鼠识别为本地输入")
+        check(classify_device_name(
+                  r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col01#2&2de3a716&0&0000") is False
+              and classify_device_name(
+                  r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col03#2&2de3a716&0&0002") is False
+              and classify_device_name(
+                  r"\\?\HID#EDGEONEVIRTUALBUS&Col03#1&29e199d8&0&0002") is False
+              and classify_device_name(r"\\?\RDP_KBD") is False
+              and classify_device_name(r"\\?\ROOT#TODESK_VIRTUAL_MOUSE") is False
+              and classify_device_name("") is False,
+              "Raw Input 将 VHF / RDP / 虚拟总线 / 远控软件键鼠识别为远程输入")
+
+        _orig_avail = win._input_watcher.available
+        _orig_auto = win._screen_off_auto_wake
+        try:
+            win._input_watcher.available = True
+            SCOFF.set_screen_off = _fake_set_so
+            SCOFF.last_input_tick = lambda: 444
+            win._set_screen_off_state(True)
+            check(win._screen_off and not win._screen_off_timer.isActive()
+                  and win._input_watcher._active,
+                  "Raw Input 可用时改为事件驱动监听（不启动轮询定时器）")
+            # 开启后 1 秒保护期内的输入不点亮
+            win._on_screen_off_input_event(
+                True, r"\\?\HID#VID_046D&PID_C547&MI_00#9&1ed190a0&0&0000")
+            pump(app, 0.05)
+            check(win._screen_off, "假熄屏开启 1 秒保护期内忽略键鼠输入")
+            win._screen_off_activated_at = time.monotonic() - 5.0
+            _logs_before = len(_logs_so)
+            _vhf = r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col03#2&2de3a716&0&0002"
+            win._on_screen_off_input_event(False, _vhf)
+            win._on_screen_off_input_event(False, _vhf)
+            pump(app, 0.1)
+            check(win._screen_off
+                  and sum("已忽略远程 / 虚拟键鼠输入" in m
+                          for m in _logs_so[_logs_before:]) == 1,
+                  "远程控制 / 虚拟键鼠（VHF）不点亮画面且只提示一次")
+            win._on_screen_off_input_event(
+                True, r"\\?\HID#VID_046D&PID_C547&MI_00#9&1ed190a0&0&0000")
+            _wait_so(lambda: not win._screen_off and not win._screen_off_busy)
+            check(not win._screen_off and _calls[-1][1] is False
+                  and any("检测到本地键鼠输入" in m for m in _logs_so),
+                  "本地物理键鼠 Raw Input 自动点亮画面并恢复自动化")
+
+            # 设置页关闭「仅关画面时键鼠自动点亮」：本地输入不点亮，手动仍可点亮
+            win._set_screen_off_auto_wake(False)
+            check(load_settings().get("screen_off_auto_wake") is False,
+                  "设置页可关闭「仅关画面时键鼠自动点亮」并持久化")
+            win._set_screen_off_state(True)
+            win._screen_off_activated_at = time.monotonic() - 5.0
+            win._on_screen_off_input_event(
+                True, r"\\?\HID#VID_046D&PID_C547&MI_00#9&1ed190a0&0&0000")
+            pump(app, 0.1)
+            check(win._screen_off, "关闭键鼠自动点亮后本地输入不会点亮画面")
+            win.btn_screen_off.click()
+            _wait_so(lambda: not win._screen_off and not win._screen_off_busy)
+            check(not win._screen_off, "关闭键鼠自动点亮后仍可点击「点亮画面」手动恢复")
+        finally:
+            win._input_watcher.available = _orig_avail
+            SCOFF.set_screen_off = _fake_set_so
+            win._set_screen_off_auto_wake(_orig_auto)
+            win._set_screen_off_state(False)
+    finally:
+        SCOFF.find_mtk_tool_jar, SCOFF.set_screen_off, SCOFF.last_input_tick = (
+            _o_find, _o_set, _o_tick)
+        win.log = _o_log
+        win.automation.set_screen_off_online(False)
+        win._screen_off_busy = False
+        win._set_screen_off_state(False)
+        if _tray_so is not None:
+            _tray_so.hide()
+        win._tray = None
+        win._update_screen_off_ui()
+        try:
+            _jar.unlink()
+        except OSError:
+            pass
+
+    # 19.6 无本地键鼠 N 分钟后自动仅关画面
+    _auto_calls: list[tuple[str, bool]] = []
+    _auto_logs: list[str] = []
+    _o_find2, _o_set2, _o_tick2 = (SCOFF.find_mtk_tool_jar, SCOFF.set_screen_off,
+                                   SCOFF.last_input_tick)
+    _o_log2 = win.log
+    _o_minutes = win._screen_off_auto_minutes
+    _o_last_in = win._last_local_input_at
+    _o_avail2 = win._input_watcher.available
+
+    def _fake_set_auto(host, off, *, runner=None, jar=None):
+        _auto_calls.append((host, bool(off)))
+        if off:
+            return True, "面板已关闭（仅关画面），Android / Wi‑Fi / Agent 保持在线"
+        return True, "面板已点亮"
+
+    try:
+        SCOFF.find_mtk_tool_jar = lambda: _jar
+        SCOFF.set_screen_off = _fake_set_auto
+        SCOFF.last_input_tick = lambda: 100
+        win.log = lambda lv, m: (_auto_logs.append(m), _o_log2(lv, m))[1]
+        win._input_watcher.available = True
+        win._set_screen_off_state(False)
+        win._set_screen_off_auto_minutes(10)
+        pump(app, 0.05)
+        check(win._screen_off_auto_minutes == 10
+              and load_settings().get("screen_off_auto_minutes") == 10
+              and win._input_watcher._active
+              and win.set_screen_off_auto.title_label.text() == "无本地键鼠自动仅关画面",
+              "可配置无本地键鼠自动仅关画面分钟数并持久化，空闲监听保持激活")
+        # 自定义时间：直接输入任意分钟、步进按钮、0 显示「关闭」
+        win.set_screen_off_auto.spin.setValue(7)
+        pump(app, 0.05)
+        check(win._screen_off_auto_minutes == 7
+              and load_settings().get("screen_off_auto_minutes") == 7
+              and win.set_screen_off_auto.spin.suffix() == " 分钟"
+              and win.set_screen_off_auto.spin.text() == "7 分钟",
+              "息屏时间可自定义任意分钟数并持久化")
+        win.set_screen_off_auto.btn_plus.click()
+        pump(app, 0.05)
+        check(win._screen_off_auto_minutes == 8
+              and load_settings().get("screen_off_auto_minutes") == 8,
+              "步进按钮可增加自定义息屏时间")
+        win.set_screen_off_auto.btn_minus.click()
+        win.set_screen_off_auto.btn_minus.click()
+        pump(app, 0.05)
+        check(win._screen_off_auto_minutes == 6
+              and win.set_screen_off_auto.btn_minus.isEnabled(),
+              "步进按钮可减少自定义息屏时间")
+        win.set_screen_off_auto.spin.setValue(0)
+        pump(app, 0.05)
+        check(win._screen_off_auto_minutes == 0
+              and win.set_screen_off_auto.spin.text() == "关闭"
+              and not win.set_screen_off_auto.btn_minus.isEnabled(),
+              "自定义息屏时间为 0 时显示关闭且不能再减")
+        win.set_screen_off_auto.spin.setValue(10)
+        pump(app, 0.05)
+        # 未达到阈值：不触发
+        win._auto_off_await_connect = False
+        win._last_local_input_at = time.monotonic()
+        win._check_auto_screen_off()
+        pump(app, 0.05)
+        check(not win._screen_off and not _auto_calls,
+              "未达到无本地键鼠时长不会自动仅关画面")
+        # 远程 / 虚拟键鼠不重置计时，本地物理键鼠重置计时
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        win._on_screen_off_input_event(False, r"\\?\HID#HID_DEVICE_SYSTEM_VHF&Col03#1")
+        check(time.monotonic() - win._last_local_input_at > 10 * 60,
+              "远程 / 虚拟键鼠输入不重置自动熄屏计时")
+        win._on_screen_off_input_event(True, r"\\?\HID#VID_046D&PID_C547&MI_00#9&1")
+        check(time.monotonic() - win._last_local_input_at < 2.0,
+              "本地物理键鼠输入会重置自动熄屏计时")
+        # 达到阈值：自动进入假熄屏并暂停自动化
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        win._check_auto_screen_off()
+        _wait_so(lambda: win._screen_off and not win._screen_off_busy)
+        check(win._screen_off and _auto_calls and _auto_calls[-1][1] is True
+              and win.automation.screen_off_online
+              and any("自动仅关画面" in m for m in _auto_logs),
+              "连续 N 分钟无本地键鼠输入后自动进入仅关画面")
+        check(win._input_watcher._active, "自动进入假熄屏后空闲监听继续激活")
+        # 点亮后重新计时：刚点亮不会立刻再次熄屏
+        win._set_screen_off_state(False)
+        win._check_auto_screen_off()
+        pump(app, 0.05)
+        check(not win._screen_off, "点亮后从当前时刻重新计时，不会立刻再次熄屏")
+        # 关闭自动（0）：不再监听也不触发
+        win._set_screen_off_auto_minutes(0)
+        pump(app, 0.05)
+        win._last_local_input_at = time.monotonic() - 999 * 60
+        win._check_auto_screen_off()
+        check(not win._screen_off and not win._input_watcher._active
+              and load_settings().get("screen_off_auto_minutes") == 0,
+              "自动仅关画面设为关闭后不触发且停止空闲监听")
+        # 显示器未连接：不触发
+        win._set_screen_off_auto_minutes(5)
+        _oc2 = win.manager.connected_sessions
+        win.manager.connected_sessions = lambda: []
+        try:
+            win._last_local_input_at = time.monotonic() - 60 * 60
+            win._check_auto_screen_off()
+            pump(app, 0.05)
+            check(not win._screen_off, "显示器未连接时不会自动仅关画面")
+        finally:
+            win.manager.connected_sessions = _oc2
+        win._auto_off_await_connect = False
+        # 失败后重置计时，避免短时间反复重试
+        def _fail_auto(host, off, *, runner=None, jar=None):
+            _auto_calls.append((host, bool(off)))
+            return False, "模拟自动写入失败"
+
+        SCOFF.set_screen_off = _fail_auto
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        win._check_auto_screen_off()
+        _wait_so(lambda: not win._screen_off_busy)
+        pump(app, 0.1)
+        check(not win._screen_off
+              and time.monotonic() - win._last_local_input_at < 2.0
+              and any("仅关画面开启失败" in m for m in _auto_logs),
+              "自动仅关画面失败后保持亮屏并重置计时")
+    finally:
+        SCOFF.find_mtk_tool_jar, SCOFF.set_screen_off, SCOFF.last_input_tick = (
+            _o_find2, _o_set2, _o_tick2)
+        win.log = _o_log2
+        win._input_watcher.available = _o_avail2
+        win._set_screen_off_state(False)
+        win._set_screen_off_auto_minutes(_o_minutes)
+        win._last_local_input_at = _o_last_in
+
+    # 19.7 启动 / 重连回读硬件状态：程序重启后也能识别面板处于仅关画面
+    _orig_get_so = SCOFF.get_screen_off
+    _sync_logs: list[str] = []
+    _o_log3 = win.log
+    win.log = lambda lv, m: (_sync_logs.append(m), _o_log3(lv, m))[1]
+    try:
+        win._set_screen_off_state(False)
+        win._screen_off_synced_host = None
+        SCOFF.find_mtk_tool_jar = lambda: _jar
+        SCOFF.get_screen_off = lambda host, *, runner=None, jar=None: (True, "0")
+        win._sync_screen_off_from_hardware()
+        _wait_so(lambda: win._screen_off and not win._screen_off_busy)
+        pump(app, 0.05)
+        check(win._screen_off
+              and win.ov_screen_off_label.text() == "已息屏 · 在线"
+              and win.btn_screen_off.text() == "点亮画面"
+              and any("已同步为已息屏" in m for m in _sync_logs),
+              "连接后回读硬件状态为 0 时同步为已息屏，界面可点亮")
+        # 同一台显示器同一连接只回读一次
+        _get_calls: list[str] = []
+        SCOFF.get_screen_off = lambda host, *, runner=None, jar=None: (
+            _get_calls.append(host), (True, "0"))[1]
+        win._sync_screen_off_from_hardware()
+        pump(app, 0.1)
+        check(not _get_calls, "同一台显示器在同一连接内只回读一次硬件状态")
+        # 硬件回读为 1：同步为亮屏
+        win._screen_off_synced_host = None
+        SCOFF.get_screen_off = lambda host, *, runner=None, jar=None: (True, "1")
+        win._sync_screen_off_from_hardware()
+        _wait_so(lambda: not win._screen_off)
+        pump(app, 0.05)
+        check(not win._screen_off and win.ov_screen_off_label.text() == "亮屏中",
+              "硬件回读为 1 时同步为亮屏状态")
+        # 同状态回读也刷新界面（修复静默连接后仅关画面区域停在「未连接」）
+        _host7 = win._primary_connected_host()
+        win.ov_screen_off_label.setText("未连接")
+        win._on_screen_off_state_read(_host7, (True, "1"))
+        pump(app, 0.05)
+        check(win.ov_screen_off_label.text() == "亮屏中"
+              and win.btn_screen_off.isEnabled()
+              and any("面板状态回读：亮屏" in m for m in _sync_logs),
+              "回读结果与当前一致时同样刷新界面并记录回读日志")
+        # 回读失败：清掉已同步标记，下次可重试
+        win._screen_off_synced_host = _host7
+        win._screen_off_sync_retries = 3
+        win._on_screen_off_state_read(_host7, (False, "模拟 TvService 忙"))
+        check(win._screen_off_synced_host is None,
+              "回读失败时清掉同步标记以便后续重试")
+        win._screen_off_sync_retries = 0
+        # 显示器未连接时不发起回读
+        _oc3 = win.manager.connected_sessions
+        win.manager.connected_sessions = lambda: []
+        try:
+            win._screen_off_synced_host = None
+            _get_calls.clear()
+            win._sync_screen_off_from_hardware()
+            pump(app, 0.1)
+            check(not _get_calls and win._screen_off_synced_host is None,
+                  "显示器未连接时不回读硬件状态")
+        finally:
+            win.manager.connected_sessions = _oc3
+    finally:
+        SCOFF.get_screen_off = _orig_get_so
+        win.log = _o_log3
+        win._screen_off_synced_host = None
+        win._screen_off_sync_retries = 0
+        win._set_screen_off_state(False)
+
+    # 19.8 悬浮球不随主窗口最小化 / 隐藏而消失；托盘双击只打开主窗口
+    from PyQt6.QtWidgets import QSystemTrayIcon
+    qp.show_ball()
+    pump(app, 0.1)
+    check(qp.ball.parent() is None and qp.ball.isVisible(),
+          "悬浮球为独立顶层窗口（无 parent）且正常显示")
+    win.showMinimized()
+    pump(app, 0.1)
+    check(qp.ball.isVisible(), "主窗口最小化时悬浮球保持显示")
+    win.showNormal()
+    pump(app, 0.1)
+    win.hide()
+    pump(app, 0.1)
+    check(qp.ball.isVisible(), "主窗口隐藏到托盘时悬浮球保持显示")
+    win.show()
+    pump(app, 0.1)
+
+    _tray_act = TrayIcon(win)
+    _orig_toggle_qp = qp.toggle
+    _orig_show_normal = win.showNormal
+    _orig_raise = win.raise_
+    _orig_activate = win.activateWindow
+    _qp_toggled: list[bool] = []
+    _main_shown: list[bool] = []
+    try:
+        qp.toggle = lambda: _qp_toggled.append(True)
+        win.showNormal = lambda: _main_shown.append(True)
+        win.raise_ = lambda: None
+        win.activateWindow = lambda: None
+        _tray_act._on_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+        check(bool(_main_shown) and not _qp_toggled,
+              "托盘双击只打开 / 还原主窗口，不再切换悬浮球显隐")
+        # 托盘菜单「悬浮球快捷控制」仍可切换
+        qp.toggle = _orig_toggle_qp
+        _ball_before = qp.ball.isVisible()
+        _tray_act._toggle_quick()
+        pump(app, 0.05)
+        check(qp.ball.isVisible() != _ball_before,
+              "托盘菜单仍可手动切换悬浮球显隐")
+        qp.show_ball()
+        pump(app, 0.05)
+    finally:
+        qp.toggle = _orig_toggle_qp
+        win.showNormal = _orig_show_normal
+        win.raise_ = _orig_raise
+        win.activateWindow = _orig_activate
+        _tray_act.hide()
+
     # 还原默认设置并清理
     s_obj = load_settings()
     s_obj["theme"] = "system"

@@ -312,6 +312,11 @@ class AutomationEngine:
         self._bootstrapped = False          # 启动后是否已完成首次规则协调
         self._override_logged: Optional[str] = None
         self._last_enforce_at = 0.0
+        # 仅关画面（假熄屏）期间暂停自动套用与回读：面板已断光，避免无意义的写入与状态误判
+        self.screen_off_online = False
+
+    def set_screen_off_online(self, on: bool) -> None:
+        self.screen_off_online = bool(on)
 
     def _log(self, level: str, msg: str) -> None:
         if self.on_log:
@@ -338,6 +343,8 @@ class AutomationEngine:
                 self._log("warn", f"定时任务异常：{exc}")
 
     def _tick(self) -> None:
+        if self.screen_off_online:
+            return
         now = time.localtime()
         hhmm = f"{now.tm_hour:02d}:{now.tm_min:02d}"
         # 兼容旧版单点触发预设

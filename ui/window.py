@@ -43,6 +43,7 @@ from core import catalog as C
 from core import config_io as CFG
 from core import provisioning as PROV
 from core import recommend as AI_RECO
+from core import screen_off as SCREEN_OFF
 from core import windows_hdr as WIN_HDR
 from core.credentials import AgentCredentials, load_credentials, load_settings, save_settings
 from core.logging import LOGGER
@@ -53,9 +54,10 @@ from core.snapshot import AUDIO_FIELDS, LIGHT_FIELDS, Snapshot
 from .dialogs import AppleDialog, ConfirmDialog, styled_combo
 from .icons import IconLabel, make_icon, source_icon_name
 from .quick_panel import QuickPanel
+from .raw_input import LocalInputWatcher
 from .theme import apply_window_backdrop, build_qss, is_system_dark, paint_app_background, palette
 from .widgets import (
-    Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlToggle, DisplayIcon,
+    Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlSpin, ControlToggle, DisplayIcon,
     Divider, ElidedLabel, GridPicker, Helper, OptionButtonRow, PageHeader, PairRow,
     ScheduleTimeline, SectionLabel, SegmentedPicker, StatusDot, StatusPill, ToggleSwitch,
     VDivider,
@@ -382,6 +384,25 @@ class MainWindow(QWidget):
         self._win_hdr_busy = False
         self._win_hdr_querying = False
         self._selected_profile_name: Optional[str] = None
+        # 仅关画面（假熄屏）状态：off 时面板断光但连接保持，本地物理键鼠自动点亮
+        self._screen_off = False
+        self._screen_off_busy = False
+        self._screen_off_worker: Optional[Worker] = None
+        self._screen_off_synced_host: Optional[str] = None
+        self._screen_off_sync_retries = 0
+        self._screen_off_activated_at = 0.0
+        self._screen_off_input_base: Optional[int] = None
+        self._screen_off_auto_wake = bool(load_settings().get("screen_off_auto_wake", True))
+        self._screen_off_ignored_logged = False
+        # 自动仅关画面：连续 N 分钟无本地物理键鼠输入后自动进入假熄屏（0 = 关闭）
+        try:
+            self._screen_off_auto_minutes = max(
+                0, min(1440, int(load_settings().get("screen_off_auto_minutes", 10))))
+        except (TypeError, ValueError):
+            self._screen_off_auto_minutes = 10
+        self._last_local_input_at = time.monotonic()
+        self._fallback_input_tick: Optional[int] = None
+        self._auto_off_await_connect = True
 
         # 跨线程 UI 桥与串行命令队列（防抖 + 顺序执行）
         self.bridge = UiBridge()
@@ -415,6 +436,22 @@ class MainWindow(QWidget):
         self.quick_panel = QuickPanel(self)
         self.quick_panel.set_windows_hdr_state(False, False, "检测中…", busy=True)
         self.quick_panel.show_ball()
+        self._update_screen_off_ui()
+
+        # 假熄屏期间监听键鼠输入：优先用 Raw Input 只认本地物理键鼠（远程 / 虚拟
+        # 键鼠不会点亮），Raw Input 不可用时回退到 GetLastInputInfo 轮询
+        self._screen_off_timer = QTimer(self)
+        self._screen_off_timer.setInterval(250)
+        self._screen_off_timer.timeout.connect(self._poll_screen_off_input)
+        self._input_watcher = LocalInputWatcher(self)
+        self._input_watcher.inputDetected.connect(self._on_screen_off_input_event)
+        self._sync_input_watcher_active()
+
+        # 无本地键鼠输入 N 分钟后自动仅关画面（每 5 秒检查一次）
+        self._auto_screen_off_timer = QTimer(self)
+        self._auto_screen_off_timer.setInterval(5000)
+        self._auto_screen_off_timer.timeout.connect(self._check_auto_screen_off)
+        self._auto_screen_off_timer.start()
 
         # 时间线当前时间指针 / 生效任务每 30s 刷新一次
         self._timeline_timer = QTimer(self)
@@ -757,7 +794,317 @@ class MainWindow(QWidget):
 
     def _on_monitor_status(self, msg: str) -> None:
         self._update_status_pill()
+        if not self.manager.connected_sessions():
+            # 连接中断后物理状态未知，按亮屏处理并停止输入轮询
+            self._screen_off_synced_host = None
+            self._screen_off_sync_retries = 0
+            if self._screen_off:
+                self._set_screen_off_state(False)
+        self._update_screen_off_ui()
+        if self.manager.connected_sessions():
+            # 首次连接 / 重连后从硬件回读面板状态，避免程序重启后误以为亮屏
+            self._sync_screen_off_from_hardware()
         self.log("info", msg)
+
+    # ── 仅关画面（假熄屏）：面板断光，Android / Wi‑Fi / Agent 保持在线 ──
+    def _primary_connected_host(self) -> Optional[str]:
+        conn = self.manager.connected_sessions()
+        if not conn:
+            return None
+        primary = self.manager.primary_session()
+        sess = primary if primary is not None and primary in conn else conn[0]
+        return sess.cred.host if sess is not None and sess.cred else None
+
+    def _set_screen_off_state(self, off: bool) -> None:
+        self._screen_off = bool(off)
+        if self.automation is not None:
+            self.automation.set_screen_off_online(self._screen_off)
+        if self._screen_off:
+            self._screen_off_activated_at = time.monotonic()
+            self._screen_off_ignored_logged = False
+            if self._input_watcher.available:
+                self._input_watcher.reset_ignored()
+                self._input_watcher.set_active(True)
+            else:
+                self._screen_off_input_base = SCREEN_OFF.last_input_tick()
+                if hasattr(self, "_screen_off_timer"):
+                    self._screen_off_timer.start()
+        else:
+            # 点亮后重新开始「无本地键鼠 N 分钟」计时，避免立刻再次自动熄屏
+            self._last_local_input_at = time.monotonic()
+            self._fallback_input_tick = None
+            self._screen_off_input_base = None
+            if hasattr(self, "_input_watcher"):
+                self._sync_input_watcher_active()
+            if hasattr(self, "_screen_off_timer"):
+                self._screen_off_timer.stop()
+        self._update_screen_off_ui()
+
+    def _sync_input_watcher_active(self) -> None:
+        """Raw Input 监听在假熄屏期间或启用自动仅关画面计时时保持激活。"""
+        watcher = getattr(self, "_input_watcher", None)
+        if watcher is None or not watcher.available:
+            return
+        watcher.set_active(bool(self._screen_off) or self._screen_off_auto_minutes > 0)
+
+    def _sync_screen_off_from_hardware(self) -> None:
+        """连接 / 重连后从硬件回读一次面板状态（g_audio__audio only），同步界面。"""
+        host = self._primary_connected_host()
+        if host is None:
+            self._screen_off_synced_host = None
+            return
+        if self._screen_off_busy or self._screen_off_synced_host == host:
+            return
+        jar = SCREEN_OFF.find_mtk_tool_jar()
+        if jar is None:
+            return
+        self._screen_off_synced_host = host
+
+        def work(_emit=None):
+            return SCREEN_OFF.get_screen_off(host, jar=jar)
+
+        worker = Worker(work, self)
+        worker.finished_ok.connect(
+            lambda res, h=host: self._on_screen_off_state_read(h, res))
+        worker.failed.connect(
+            lambda msg, h=host: self._on_screen_off_state_read(h, (False, msg)))
+        worker.start()
+
+    def _on_screen_off_state_read(self, host: str, result) -> None:
+        if isinstance(result, tuple) and len(result) == 2:
+            ok, state = bool(result[0]), str(result[1])
+        else:
+            ok, state = False, str(result)
+        if not ok:
+            # 读取失败（例如启动瞬间 TvService 忙）：清掉已同步标记并自动重试
+            self.log("debug", f"读取仅关画面硬件状态失败：{state}")
+            if host == self._primary_connected_host():
+                self._screen_off_synced_host = None
+                if self._screen_off_sync_retries < 3:
+                    self._screen_off_sync_retries += 1
+                    QTimer.singleShot(3000, self._sync_screen_off_from_hardware)
+            return
+        self._screen_off_sync_retries = 0
+        if host != self._primary_connected_host():
+            return
+        if self._screen_off_busy:
+            # 正在切换中，稍后由状态消息重新同步
+            self._screen_off_synced_host = None
+            return
+        off = state.strip() == "0"
+        if off != self._screen_off:
+            if off:
+                self.log(
+                    "info",
+                    "检测到显示器面板当前处于仅关画面状态，已同步为已息屏（移动本地键鼠或点击「点亮画面」可恢复）")
+            else:
+                self.log("info", "检测到显示器面板已点亮，已同步为亮屏状态")
+            self._set_screen_off_state(off)
+        else:
+            self.log("info", f"面板状态回读：{'仅关画面（已息屏）' if off else '亮屏'}")
+            self._update_screen_off_ui()
+
+    def _check_auto_screen_off(self) -> None:
+        """定时检查：连续 N 分钟无本地物理键鼠输入且显示器在线时自动仅关画面。"""
+        minutes = self._screen_off_auto_minutes
+        if minutes <= 0 or self._screen_off or self._screen_off_busy:
+            return
+        host = self._primary_connected_host()
+        now = time.monotonic()
+        if host is None:
+            self._auto_off_await_connect = True
+            return
+        if self._auto_off_await_connect:
+            # 刚连接上时从当前时刻开始计时，避免启动很久后才连上就立刻熄屏
+            self._auto_off_await_connect = False
+            self._last_local_input_at = now
+        if not self._input_watcher.available:
+            # Raw Input 不可用时回退：以系统最近输入时间近似本地输入
+            tick = SCREEN_OFF.last_input_tick()
+            if tick is not None:
+                if self._fallback_input_tick is None:
+                    self._fallback_input_tick = tick
+                elif tick != self._fallback_input_tick:
+                    self._fallback_input_tick = tick
+                    self._last_local_input_at = now
+        if SCREEN_OFF.find_mtk_tool_jar() is None:
+            return
+        if now - self._last_local_input_at >= minutes * 60:
+            self.log("info", f"已 {minutes} 分钟无本地键鼠输入，自动仅关画面（在线省电）")
+            self.toggle_screen_off(True, source="自动省电")
+
+    def toggle_screen_off(self, off: Optional[bool] = None, source: str = "界面") -> None:
+        """切换仅关画面（假熄屏）。off=None 时按当前状态取反。"""
+        if self._screen_off_busy:
+            return
+        target = (not self._screen_off) if off is None else bool(off)
+        if target == self._screen_off:
+            return
+        host = self._primary_connected_host()
+        if host is None:
+            self.log("warn", "未连接显示器，无法切换仅关画面")
+            self._update_screen_off_ui()
+            return
+        jar = SCREEN_OFF.find_mtk_tool_jar()
+        if jar is None:
+            self.log("warn", "缺少 MtkDirectTool.jar，无法使用仅关画面（假熄屏）")
+            self._update_screen_off_ui()
+            return
+        self._screen_off_busy = True
+        self._update_screen_off_ui()
+        self.log("info", f"正在{'关闭画面（假熄屏）' if target else '点亮画面'}…（{source}）")
+
+        def work(_emit=None):
+            return SCREEN_OFF.set_screen_off(host, off=target, jar=jar)
+
+        worker = Worker(work, self)
+        worker.finished_ok.connect(
+            lambda res, t=target: self._on_screen_off_done(t, res))
+        worker.failed.connect(
+            lambda msg, t=target: self._on_screen_off_done(t, (False, msg)))
+        self._screen_off_worker = worker
+        worker.start()
+
+    def _on_screen_off_done(self, target: bool, result) -> None:
+        self._screen_off_busy = False
+        if isinstance(result, tuple) and len(result) == 2:
+            ok, detail = bool(result[0]), str(result[1])
+        else:
+            ok, detail = False, str(result)
+        if ok:
+            self._set_screen_off_state(target)
+            if target:
+                self.log("info", f"已仅关闭画面（假熄屏）：{detail}；移动本地键鼠自动点亮（远程操作不会点亮）")
+            else:
+                self.log("info", f"画面已点亮：{detail}")
+                self.refresh_now()
+        else:
+            self.log("warn", f"仅关画面{'开启' if target else '关闭'}失败：{detail}")
+            # 失败后重置自动熄屏计时，避免每隔几秒反复重试刷日志
+            self._last_local_input_at = time.monotonic()
+            self._update_screen_off_ui()
+
+    def _on_screen_off_input_event(self, is_local: bool, device_name: str) -> None:
+        """Raw Input 回调：只有本地物理键鼠才自动点亮，远程 / 虚拟键鼠只记录一次。"""
+        if is_local:
+            # 无论是否处于假熄屏，本地物理键鼠输入都会重置自动熄屏计时
+            self._last_local_input_at = time.monotonic()
+        if not self._screen_off or self._screen_off_busy:
+            return
+        if time.monotonic() - self._screen_off_activated_at < 1.0:
+            return
+        if is_local:
+            if not self._screen_off_auto_wake:
+                return
+            self.log(
+                "info",
+                f"检测到本地键鼠输入，自动点亮画面（{self._short_device_name(device_name)}）")
+            self.toggle_screen_off(False, source="本地键鼠")
+            return
+        if not self._screen_off_ignored_logged:
+            self._screen_off_ignored_logged = True
+            self.log(
+                "info",
+                "已忽略远程 / 虚拟键鼠输入，画面保持关闭；如需点亮请点击「点亮画面」"
+                "（可在设置页关闭「仅关画面时键鼠自动点亮」）")
+
+    @staticmethod
+    def _short_device_name(name: str) -> str:
+        parts = [p for p in (name or "").split("#") if p]
+        if len(parts) >= 2:
+            return parts[1][:60]
+        return (name or "未知设备")[:60]
+
+    def _poll_screen_off_input(self) -> None:
+        """回退路径（Raw Input 不可用时）：轮询系统最近输入，自动点亮画面。"""
+        if not self._screen_off:
+            if hasattr(self, "_screen_off_timer"):
+                self._screen_off_timer.stop()
+            return
+        tick = SCREEN_OFF.last_input_tick()
+        if tick is None:
+            return
+        if time.monotonic() - self._screen_off_activated_at < 1.0:
+            self._screen_off_input_base = tick
+            return
+        if self._screen_off_input_base is None:
+            self._screen_off_input_base = tick
+            return
+        if tick != self._screen_off_input_base:
+            self._screen_off_input_base = tick
+            self._last_local_input_at = time.monotonic()
+            if not self._screen_off_auto_wake or self._screen_off_busy:
+                return
+            self.log("info", "检测到键鼠输入，自动点亮画面")
+            self.toggle_screen_off(False, source="输入唤醒")
+
+    def _set_screen_off_auto_wake(self, enable: bool) -> None:
+        self._screen_off_auto_wake = bool(enable)
+        s = load_settings()
+        s["screen_off_auto_wake"] = self._screen_off_auto_wake
+        save_settings(s)
+        self._update_screen_off_ui()
+
+    def _set_screen_off_auto_minutes(self, value) -> None:
+        try:
+            minutes = max(0, min(1440, int(value)))
+        except (TypeError, ValueError):
+            minutes = 0
+        self._screen_off_auto_minutes = minutes
+        s = load_settings()
+        s["screen_off_auto_minutes"] = minutes
+        save_settings(s)
+        widget = getattr(self, "set_screen_off_auto", None)
+        if widget is not None:
+            widget.set_value(minutes)
+        # 修改阈值（或启用）后重新计时
+        self._last_local_input_at = time.monotonic()
+        self._fallback_input_tick = None
+        self._auto_off_await_connect = self._primary_connected_host() is None
+        self._sync_input_watcher_active()
+        self._update_screen_off_ui()
+
+    def _update_screen_off_ui(self) -> None:
+        supported = SCREEN_OFF.find_mtk_tool_jar() is not None
+        connected = bool(self.manager.connected_sessions())
+        usable = supported and connected
+        off = self._screen_off
+        busy = self._screen_off_busy
+        if busy:
+            state_txt = "处理中…"
+            btn_txt = "处理中…"
+        elif off:
+            state_txt = "已息屏 · 在线"
+            btn_txt = "点亮画面"
+        else:
+            state_txt = "亮屏中" if connected else "未连接"
+            btn_txt = "仅关画面"
+        tip = ("只关闭显示器面板与背光，Android、Wi‑Fi 与 Agent 保持在线；"
+               "移动本地鼠标或按本地键盘自动点亮，远程控制与虚拟键鼠不会点亮画面。")
+        if self._screen_off_auto_minutes > 0:
+            tip += f" 连续 {self._screen_off_auto_minutes} 分钟无本地键鼠输入会自动仅关画面。"
+        if not self._screen_off_auto_wake:
+            tip += " 当前已关闭键鼠自动点亮，请点击「点亮画面」手动恢复。"
+        if not supported:
+            tip = "缺少 MtkDirectTool.jar，仅关画面不可用（详见 README）"
+        if hasattr(self, "ov_screen_off_label"):
+            self.ov_screen_off_label.setText(state_txt)
+            self.btn_screen_off.setText(btn_txt)
+            self.btn_screen_off.setEnabled(usable and not busy)
+            self.btn_screen_off.setToolTip(tip)
+        if hasattr(self, "quick_panel"):
+            self.quick_panel.set_screen_off_state(
+                off, usable, busy, state_txt)
+        act = getattr(self._tray, "act_screen_off", None) if self._tray is not None else None
+        if act is not None:
+            act.blockSignals(True)
+            try:
+                act.setChecked(off)
+            finally:
+                act.blockSignals(False)
+            act.setText("点亮画面" if off else "仅关画面（假熄屏）")
+            act.setEnabled(usable and not busy)
+            act.setToolTip(tip)
 
     @pyqtSlot(str)
     def _on_monitor_reconnected(self, key: str) -> None:
@@ -774,6 +1121,11 @@ class MainWindow(QWidget):
         self._refresh_device_rows()
         if hasattr(self, "quick_panel"):
             self.quick_panel.refresh_icons()
+        # 重连后不假设面板已亮，统一从硬件回读真实状态（重启程序后也能恢复为「已息屏」）
+        self._screen_off_synced_host = None
+        self._screen_off_sync_retries = 0
+        self._update_screen_off_ui()
+        self._sync_screen_off_from_hardware()
         if self.automation is not None:
             def work():
                 try:
@@ -932,6 +1284,19 @@ class MainWindow(QWidget):
         btn2.clicked.connect(lambda: self.switch_page("automation"))
         row2.addWidget(btn2)
         c_quick.add_layout(row2)
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("仅关画面（假熄屏）"))
+        row3.addStretch(1)
+        self.ov_screen_off_label = QLabel("亮屏中")
+        self.ov_screen_off_label.setObjectName("ControlValue")
+        row3.addWidget(self.ov_screen_off_label)
+        self.btn_screen_off = QPushButton("仅关画面")
+        self.btn_screen_off.setObjectName("Chip")
+        self.btn_screen_off.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_screen_off.clicked.connect(
+            lambda _=False: self.toggle_screen_off())
+        row3.addWidget(self.btn_screen_off)
+        c_quick.add_layout(row3)
         self._insert(lay, PairRow(c_src, c_quick))
         self._insert(lay, Helper("GPro Copilot for Windows · 协议 v3"))
         self._add_page("overview", area)
@@ -1796,7 +2161,20 @@ class MainWindow(QWidget):
                                            subtitle="写入当前用户的启动项")
         self.set_restore = ControlToggle("连接时恢复上次亮度与音量",
                                          s.get("restore_on_connect", False))
-        for w in (self.set_theme, self.set_close_behavior, self.set_autostart, self.set_restore):
+        self.set_screen_off_wake = ControlToggle(
+            "仅关画面时键鼠自动点亮", s.get("screen_off_auto_wake", True),
+            subtitle="只响应本地物理键鼠；远程控制与虚拟键鼠不会点亮画面")
+        try:
+            _auto_min = max(0, min(1440, int(s.get("screen_off_auto_minutes", 10))))
+        except (TypeError, ValueError):
+            _auto_min = 10
+        self.set_screen_off_auto = ControlSpin(
+            "无本地键鼠自动仅关画面",
+            minimum=0, maximum=1440, value=_auto_min,
+            suffix=" 分钟", special_zero="关闭",
+            subtitle="0 为关闭 · 可自定义 1–1440 分钟")
+        for w in (self.set_theme, self.set_close_behavior, self.set_autostart,
+                  self.set_restore, self.set_screen_off_wake, self.set_screen_off_auto):
             c2.add(w)
         right.addWidget(c2)
 
@@ -2060,6 +2438,8 @@ class MainWindow(QWidget):
         self.set_close_behavior.currentChanged.connect(self._on_close_behavior)
         self.set_autostart.toggled.connect(self._set_autostart)
         self.set_restore.toggled.connect(self._set_restore_setting)
+        self.set_screen_off_wake.toggled.connect(self._set_screen_off_auto_wake)
+        self.set_screen_off_auto.valueChanged.connect(self._set_screen_off_auto_minutes)
         self.btn_export_log.clicked.connect(self._export_log)
         self.btn_export_config.clicked.connect(self._export_config)
         self.btn_import_config.clicked.connect(self._import_config)
@@ -2313,6 +2693,10 @@ class MainWindow(QWidget):
         primary = self.manager.primary_session()
         if primary and key.lower() != primary.key.lower():
             return
+        # 首次连接 / 重连后（含程序重启后的首次快照）从硬件回读面板状态，
+        # 并刷新仅关画面区域的连接状态（静默连接不会发状态消息）
+        self._sync_screen_off_from_hardware()
+        self._update_screen_off_ui()
         self._syncing = True
         try:
             hdr = snap.is_hdr
@@ -3419,6 +3803,7 @@ class MainWindow(QWidget):
     def attach_tray(self, tray) -> None:
         self._tray = tray
         tray.set_connected(bool(self.manager.connected_sessions()))
+        self._update_screen_off_ui()
 
     def attach_hud(self, hud) -> None:
         self._hud = hud

@@ -279,10 +279,14 @@ class QuickPanel(QWidget):
         self._brightness_follow = True
         self._builtin_level = 60
         self._syncing = False
+        self._so_off = False
+        self._so_enabled = False
+        self._so_busy = False
+        self._so_text = "未连接"
         self._build()
 
-        # 悬浮球（独立顶层窗口，归属主窗口生命周期）
-        self.ball = QuickBall(main_win)
+        # 悬浮球：独立顶层窗口（不设 parent），避免主窗口最小化 / 隐藏到托盘时被系统一并隐藏
+        self.ball = QuickBall()
         self.ball.hovered.connect(self._on_ball_hovered)
         self.ball.left.connect(self._hover_timer_stop)
         self.ball.clicked.connect(self._on_ball_clicked)
@@ -371,6 +375,34 @@ class QuickPanel(QWidget):
         hl.addWidget(self.hdr_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         hcl.addLayout(hl)
         sl.addWidget(self.hdr_card)
+
+        # 仅关画面（假熄屏）：只关背光，Android / Wi‑Fi / Agent 保持在线
+        self.screen_off_card, sol = self._card()
+        sol.setContentsMargins(12, 8, 12, 8)
+        so_row = QHBoxLayout()
+        so_row.setContentsMargins(0, 0, 0, 0)
+        so_row.setSpacing(8)
+        so_col = QVBoxLayout()
+        so_col.setSpacing(1)
+        so_lbl = QLabel("仅关画面（假熄屏）")
+        so_lbl.setObjectName("PanelLabel")
+        so_col.addWidget(so_lbl)
+        self.screen_off_state = QLabel("未连接")
+        self.screen_off_state.setObjectName("PanelStatus")
+        so_col.addWidget(self.screen_off_state)
+        so_row.addLayout(so_col, 1)
+        self.screen_off_btn = QPushButton("仅关画面")
+        self.screen_off_btn.setObjectName("PanelHdrBtn")
+        self.screen_off_btn.setCheckable(True)
+        self.screen_off_btn.setEnabled(False)
+        self.screen_off_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.screen_off_btn.setToolTip(
+            "只关闭显示器面板与背光，Android、Wi‑Fi 与 Agent 保持在线；"
+            "本地键鼠输入自动点亮，远程控制与虚拟键鼠不会点亮画面。")
+        self.screen_off_btn.clicked.connect(self._on_screen_off_clicked)
+        so_row.addWidget(self.screen_off_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        sol.addLayout(so_row)
+        sl.addWidget(self.screen_off_card)
 
         # 画面模式卡（按当前信号域切换 SDR / HDR 三档快捷模式）
         self.mode_card, ml = self._card()
@@ -708,6 +740,10 @@ class QuickPanel(QWidget):
                 f"未连接 · {hint_sess.hint_short}" if hint_sess else "未连接")
             self.status.setStyleSheet(f"color: {c['muted']};")
             self.ball.set_connected(False)
+            if not self._so_busy:
+                self._so_enabled = False
+                self._so_text = "未连接"
+                self._apply_screen_off()
             self._syncing = True
             try:
                 self.mode_sdr.set_value(None)
@@ -765,6 +801,33 @@ class QuickPanel(QWidget):
 
     def _on_hdr_clicked(self, checked: bool) -> None:
         self.main_win.request_windows_hdr(bool(checked), source="悬浮球")
+
+    def set_screen_off_state(self, off: bool, enabled: bool, busy: bool,
+                             state_text: str) -> None:
+        """由主窗口同步仅关画面（假熄屏）状态。"""
+        self._so_off = bool(off)
+        self._so_enabled = bool(enabled)
+        self._so_busy = bool(busy)
+        self._so_text = str(state_text)
+        self._apply_screen_off()
+
+    def _apply_screen_off(self) -> None:
+        btn = self.screen_off_btn
+        btn.blockSignals(True)
+        try:
+            btn.setChecked(self._so_off)
+        finally:
+            btn.blockSignals(False)
+        if self._so_busy:
+            btn.setText("处理中…")
+            btn.setEnabled(False)
+        else:
+            btn.setText("点亮画面" if self._so_off else "仅关画面")
+            btn.setEnabled(self._so_enabled)
+        self.screen_off_state.setText(self._so_text)
+
+    def _on_screen_off_clicked(self, checked: bool) -> None:
+        self.main_win.toggle_screen_off(bool(checked), source="悬浮球")
 
     def _on_mode_selected(self, value: int) -> None:
         if self._syncing:
