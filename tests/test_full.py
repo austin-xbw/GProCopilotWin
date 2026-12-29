@@ -3700,6 +3700,26 @@ def main():
             win._handle_power_broadcast(0x9999)
             pump(app, 0.1)
             check(_calls25 == ["sleep", "wake"], "无关电源广播不触发探活")
+            # 原生事件入口：PyQt6 下不可调用 super().nativeEvent()（会导致 QtCore 崩溃），
+            # 未处理消息直接返回 (False, 0)，命中电源广播时转交 _handle_power_broadcast。
+            import ctypes
+            from ctypes import wintypes
+            from PyQt6 import sip
+            from PyQt6.QtCore import QByteArray
+            _msg25 = wintypes.MSG()
+            _msg25.message = 0x0218
+            _msg25.wParam = 0x0004
+            _ret25 = win.nativeEvent(
+                QByteArray(b"windows_generic_MSG"),
+                sip.voidptr(ctypes.addressof(_msg25)),
+            )
+            pump(app, 0.2)
+            check(tuple(_ret25) == (False, 0), "nativeEvent 命中电源广播仍返回 (False, 0)")
+            check(_calls25 == ["sleep", "wake", "sleep"], "nativeEvent 电源广播转交休眠处理")
+            check(
+                win.nativeEvent(QByteArray(b"other_event"), None) == (False, 0),
+                "nativeEvent 无关／空消息安全返回 (False, 0)",
+            )
         finally:
             win.manager.note_system_sleep = _o_sleep25
             win.manager.handle_system_wake = _o_wake25

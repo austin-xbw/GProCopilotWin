@@ -4068,15 +4068,19 @@ class MainWindow(QWidget):
             self.log("warn", f"系统唤醒后探活处理异常：{exc}")
 
     def nativeEvent(self, event_type, message):  # noqa: N802
+        # 注意：PyQt6 下不能调用 super().nativeEvent()——会在 winId() 创建原生窗口时
+        # 触发 QtCore 访问冲突崩溃；未处理的消息直接返回 (False, 0) 交回 Qt 默认处理。
         try:
-            if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            if message is not None and bytes(event_type) in (
+                b"windows_generic_MSG", b"windows_dispatcher_MSG"
+            ):
                 from ctypes import wintypes
                 msg = wintypes.MSG.from_address(int(message))
                 if msg.message == WM_POWERBROADCAST:
                     self._handle_power_broadcast(int(msg.wParam))
         except Exception:
             pass
-        return super().nativeEvent(event_type, message)
+        return False, 0
 
     def closeEvent(self, event) -> None:
         if self._tray and load_settings().get("minimize_to_tray", True):
