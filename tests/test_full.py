@@ -50,13 +50,16 @@ class MockAgent:
         self.lock = threading.Lock()
         self.conns: set = set()
         self.drop_ping = False
+        # 握手 caps：默认与旧版 Agent 一致不带 versionCode，升级测试可按需覆写
+        self.caps: dict = {"jniRead": True}
         self.srv = socket.socket()
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port))
         self.srv.listen(2)
         self.port = self.srv.getsockname()[1]
         self.stop = threading.Event()
-        self.state = {"volume": 20, "muted": False, "backlight": 80}
+        self.state = {"volume": 20, "muted": False, "backlight": 80,
+                      "lastNonZeroVolume": 20}
         self.block_source_switch = False
         self.is_hdr = False
         self.jni: dict[str, int] = {}
@@ -106,7 +109,7 @@ class MockAgent:
 
         try:
             send({"t": "hello", "v": 3, "deviceId": self.device_id,
-                  "nonce": nonce, "caps": {"jniRead": True}})
+                  "nonce": nonce, "caps": dict(self.caps)})
             line = b""
             while b"\n" not in line:
                 chunk = conn.recv(4096)
@@ -191,10 +194,25 @@ class MockAgent:
         if cmd == "state":
             return dict(self.state)
         if cmd == "volume.set":
-            self.state["volume"] = int(p["value"])
+            value = int(p["value"])
+            if p.get("unmute"):
+                self.state["muted"] = False
+            self.state["volume"] = value
+            # 与 Agent UnmuteRestore.afterExplicitVolumeSet 一致：目标 0 清空记忆
+            self.state["lastNonZeroVolume"] = value if value > 0 else 0
             return dict(self.state)
         if cmd == "volume.mute":
-            self.state["muted"] = bool(p["muted"])
+            want = bool(p["muted"])
+            if want:
+                if not self.state.get("muted") and self.state["volume"] > 0:
+                    self.state["lastNonZeroVolume"] = self.state["volume"]
+                self.state["muted"] = True
+                self.state["volume"] = 0
+            else:
+                self.state["muted"] = False
+                # 与固件一致：取消静音后异步恢复静音前音量（首包直接带恢复后的值）
+                if self.state["volume"] == 0 and self.state.get("lastNonZeroVolume", 0) > 0:
+                    self.state["volume"] = self.state["lastNonZeroVolume"]
             return dict(self.state)
         if cmd == "backlight.set" or cmd == "backlight.ramp":
             self.state["backlight"] = int(p["value"])
@@ -2553,6 +2571,1147 @@ def main():
         win.raise_ = _orig_raise
         win.activateWindow = _orig_activate
         _tray_act.hide()
+
+    # 19.9 定时任务 / 启动恢复套用预设后，「当前预设」标签同步更新（修复显示未使用预设）
+    _now4 = time.localtime()
+    _now4_m = _now4.tm_hour * 60 + _now4.tm_min
+    _fmt4 = lambda m: f"{(m % 1440) // 60:02d}:{(m % 1440) % 60:02d}"
+    _p_sched = AUTO.Profile(name="定时生效预设",
+                            values={"picture_mode": 2, "backlight": 55},
+                            apply_audio=False, apply_light=False)
+    AUTO.save_profiles([_p_sched])
+    AUTO.save_rules([AUTO.ScheduleRule(id="sched-sync", profile_name="定时生效预设",
+                                       start=_fmt4(_now4_m - 30), end=_fmt4(_now4_m + 30),
+                                       enabled=True)])
+    ctrl.snapshot.signal_is_hdr = False
+    win._active_preset_name = "未使用预设"
+    win._refresh_summary()
+    check(win.ov_preset_label.text() == "未使用预设"
+          and win.pic_preset_name.text() == "未使用预设",
+          "初始未套用预设时显示未使用预设")
+    _o_log_ps = win.log
+    _logs_ps: list[str] = []
+    try:
+        win.log = lambda lv, m: (_logs_ps.append(m), _o_log_ps(lv, m))[1]
+        win.automation.reconcile_rules()
+        _d4 = time.monotonic() + 6.0
+        while time.monotonic() < _d4 and win.ov_preset_label.text() != "定时生效预设":
+            pump(app, 0.1)
+        check(win.ov_preset_label.text() == "定时生效预设"
+              and win.pic_preset_name.text() == "定时生效预设"
+              and load_settings().get("active_profile_name") == "定时生效预设",
+              f"定时任务套用预设后概览与画面页「当前预设」同步更新 (ov={win.ov_preset_label.text()!r})")
+    finally:
+        win.log = _o_log_ps
+    AUTO.save_rules([], None)
+    AUTO.save_profiles([])
+
+    # 20. 静音前音量记忆 / 静音态调音量带 unmute / 取消静音零闪烁
+    print("\n=== 20. 静音前音量记忆与静音态调音量 ===")
+    from core.protocol import StateEvent
+    from core.snapshot import effective_volume, reconcile_last_non_zero_volume
+
+    check(reconcile_last_non_zero_volume(None, 24, False) == 24,
+          "未静音非零音量记录为静音前记忆 (24)")
+    check(reconcile_last_non_zero_volume(24, 0, True, None) == 24,
+          "旧 Agent 静音回报 volume=0/muted=true 且无上报时保留记忆")
+    check(reconcile_last_non_zero_volume(None, 0, True, 24) == 24,
+          "新 Agent 上报的 lastNonZeroVolume 可补充本地记忆")
+    check(reconcile_last_non_zero_volume(24, 0, False, 24) is None,
+          "未静音且音量归零时清空记忆")
+    check(reconcile_last_non_zero_volume(24, 0, False, None, volume_confirmed=False) == 24,
+          "仅 muted 变化（音量未确认）时不误清空记忆")
+    check(effective_volume(0, True, 24) == 24
+          and effective_volume(0, False, 24) == 24
+          and effective_volume(30, False, 24) == 30
+          and effective_volume(0, False, None) == 0,
+          "有效音量：静音或取消静音恢复中优先使用记忆，其余用设备真值")
+
+    prim20 = win.manager.primary_session()
+    ctrl20 = prim20.controller
+    agent20 = a if prim20.key == a.device_id else b
+    agent20.state = {"volume": 30, "muted": False, "backlight": 80,
+                     "lastNonZeroVolume": 30}
+    ctrl20.refresh("audio", wait=True)
+    check(ctrl20.snapshot.last_non_zero_volume == 30,
+          "回读状态记录静音前音量记忆 (30)")
+
+    ctrl20.set_muted(True)
+    win.ov_volume._touched_at = 0
+    win.on_snapshot(agent20.device_id, ctrl20.snapshot)
+    check(ctrl20.snapshot.muted is True and ctrl20.snapshot.volume == 0
+          and ctrl20.snapshot.last_non_zero_volume == 30,
+          "静音后设备真值归零且保留静音前记忆 (30)")
+    check(win.ov_volume.slider.value() == 30 and win.ov_mute.check.isChecked(),
+          "静音时概览滑块显示记忆音量 (30) 且静音开关开启")
+
+    agent20.clear()
+    win.ov_volume.slider.setValue(42)
+    _d20 = time.monotonic() + 2.5
+    while time.monotonic() < _d20 and (agent20.count("volume.set") == 0
+                                       or ctrl20.snapshot.muted is not False):
+        pump(app, 0.05)
+    _vset20 = agent20.last("volume.set") or {}
+    check(_vset20.get("value") == 42 and _vset20.get("unmute") is True,
+          "静音态调音量发送 volume.set(value=42, unmute=true)")
+    check(agent20.state["volume"] == 42 and agent20.state["muted"] is False
+          and ctrl20.snapshot.volume == 42 and ctrl20.snapshot.muted is False
+          and ctrl20.snapshot.last_non_zero_volume == 42,
+          "静音态调音量后设备与快照均解除静音且记忆更新为 42")
+    win.on_snapshot(agent20.device_id, ctrl20.snapshot)
+    check(not win.ov_mute.check.isChecked() and win.ov_volume.slider.value() == 42,
+          "解除静音后界面静音开关关闭、滑块为 42")
+
+    # 取消静音响应只含 muted（旧 Agent / 恢复中）：不把旧 volume=0 当确认值误清记忆
+    ctrl20.set_muted(True)
+    check(ctrl20.snapshot.volume == 0 and ctrl20.snapshot.muted is True
+          and ctrl20.snapshot.last_non_zero_volume == 42,
+          "再次静音恢复 volume=0 并保留记忆 (42)")
+    with ctrl20._lock:
+        ctrl20._apply_state_locked({"muted": False})
+    snap20 = ctrl20.snapshot
+    check(snap20.muted is False and snap20.volume == 0
+          and snap20.last_non_zero_volume == 42 and snap20.effective_volume == 42,
+          "取消静音响应缺 volume 时不清空记忆，有效音量保持 42")
+    win.ov_volume._touched_at = 0
+    win.on_snapshot(agent20.device_id, snap20)
+    check(win.ov_volume.slider.value() == 42,
+          "取消静音恢复中界面滑块保持记忆值 42（零闪烁）")
+
+    ctrl20.set_muted(False)
+    check(ctrl20.snapshot.muted is False and ctrl20.snapshot.volume == 42,
+          "新 Agent 取消静音首包带恢复后的音量 (42)")
+
+    ctrl20.set_volume(0)
+    check(ctrl20.snapshot.volume == 0 and ctrl20.snapshot.last_non_zero_volume is None
+          and ctrl20.snapshot.effective_volume == 0,
+          "显式把音量写到 0 清空静音前记忆")
+
+    ctrl20._on_state_event(StateEvent(seq=1, ts=1, source="agent", volume=25))
+    check(ctrl20.snapshot.last_non_zero_volume == 25,
+          "状态事件仅更新 volume 时记录记忆 (25)")
+    ctrl20._on_state_event(StateEvent(seq=2, ts=2, source="agent", volume=0, muted=True))
+    check(ctrl20.snapshot.last_non_zero_volume == 25
+          and ctrl20.snapshot.effective_volume == 25,
+          "静音事件 volume=0/muted=true 保留记忆且有效音量为 25")
+    ctrl20._on_state_event(StateEvent(seq=3, ts=3, source="agent", volume=0, muted=False))
+    check(ctrl20.snapshot.last_non_zero_volume is None,
+          "未静音状态事件 volume=0 清空记忆")
+    ctrl20._on_state_event(StateEvent(seq=4, ts=4, source="agent", volume=20, muted=False))
+
+    # 恢复 MockAgent 初始状态，避免影响后续清理流程
+    agent20.state = {"volume": 20, "muted": False, "backlight": 80,
+                     "lastNonZeroVolume": 20}
+    ctrl20.refresh("overview", wait=True)
+
+    # 21. 重连时显示器端 Agent 自动升级（版本协商 / 五步流程 / 恢复 ADB / 失败冷却）
+    print("\n=== 21. 重连时显示器端 Agent 自动升级 ===")
+    from core import provisioning as P21
+    from core.protocol import AgentClient as _AgentClient21
+
+    _c21v = MockAgent()
+    try:
+        _c21v.caps = {"jniRead": True, "versionCode": 12, "versionName": "2.0.0"}
+        _cli21 = _AgentClient21("127.0.0.1", _c21v.device_id, _c21v.token, port=_c21v.port)
+        _cli21.connect()
+        check(_cli21.agent_version_code == 12 and _cli21.agent_version_name == "2.0.0",
+              "握手 caps.versionCode / versionName 解析为 12 / 2.0.0")
+        _cli21.close()
+        _c21v.caps = {"jniRead": True}
+        _cli21 = _AgentClient21("127.0.0.1", _c21v.device_id, _c21v.token, port=_c21v.port)
+        _cli21.connect()
+        check(_cli21.agent_version_code == 0 and _cli21.agent_version_name == "",
+              "旧版 Agent 未上报 versionCode 时为 0（不参与自动升级）")
+        _cli21.close()
+    finally:
+        _c21v.close()
+
+    _orig_connect21 = P21.connect_adb_with_retry
+    _orig_upgrade21 = P21.upgrade_agent_in_place
+    _orig_wait21 = P21.wait_tcp_port
+    _orig_shell21 = P21.set_adb_enabled_via_shell
+    c21 = c22 = c23 = c24 = None
+    mgr21 = mgr22 = mgr23 = mgr24 = None
+    try:
+        c21 = MockAgent()
+        c21.caps = {"jniRead": True, "versionCode": 12, "versionName": "2.0.0"}
+        c21.settings["adb_enabled"] = "0"
+        states21: list[tuple[str, str, str]] = []
+        logs21: list[str] = []
+        reconn21: list[str] = []
+        adb_conn21: list[str] = []
+        upg_calls21: list[tuple[str, str]] = []
+        shell_calls21: list[tuple[str, bool]] = []
+        provider_calls21: list[int] = []
+
+        def _p21_provider():
+            provider_calls21.append(1)
+            return {"version_code": 13, "version_name": "2.0.1",
+                    "path": str(TMP_HOME / "fake-agent.apk")}
+
+        def _p21_connect(host, port=5555, **kw):
+            adb_conn21.append(host)
+            return True, 1, "connected"
+
+        def _p21_upgrade(host, apk_path, port=5555, **kw):
+            upg_calls21.append((host, apk_path))
+            c21.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+
+        def _p21_wait(host, port=P21.AGENT_PORT, **kw):
+            return True
+
+        def _p21_shell(host, enabled, port=5555, **kw):
+            shell_calls21.append((host, enabled))
+            return True
+
+        P21.connect_adb_with_retry = _p21_connect
+        P21.upgrade_agent_in_place = _p21_upgrade
+        P21.wait_tcp_port = _p21_wait
+        P21.set_adb_enabled_via_shell = _p21_shell
+
+        mgr21 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: logs21.append(m),
+            on_status=logs21.append,
+            on_reconnected=reconn21.append,
+            agent_auto_upgrade=True,
+            agent_apk_provider=_p21_provider,
+            agent_upgrade_state=lambda k, st, m: states21.append((k, st, m)),
+        )
+        mgr21.sessions.clear()
+        mgr21.primary_id = None
+        s21 = mgr21.add_device(c21.cred)
+        check(mgr21.connect_all() == {c21.device_id: True}, "自动升级场景会话初始连接成功")
+        _d21 = time.monotonic() + 8.0
+        while time.monotonic() < _d21 and not any(
+                st == "succeeded" for _, st, _ in states21):
+            pump(app, 0.05)
+        check(any(st == "upgrading" for _, st, _ in states21)
+              and any(st == "succeeded" for _, st, _ in states21),
+              "检测到旧版 Agent 后先上报 upgrading，再上报 succeeded")
+        check(upg_calls21 == [(c21.cred.host, str(TMP_HOME / "fake-agent.apk"))],
+              "通过 ADB 原地覆盖安装目标 APK")
+        check(adb_conn21 == [c21.cred.host] and len(provider_calls21) == 1,
+              "升级前检查 APK 版本并用 ADB 连接重试")
+        _adb_cmds21 = [p.get("value") for cmd, p in c21.commands
+                       if cmd == "setting.set" and p.get("key") == "adb_enabled"]
+        check(_adb_cmds21[:1] == ["1"] and _adb_cmds21[-1:] == ["0"]
+              and c21.settings.get("adb_enabled") == "0",
+              f"升级前临时开启 ADB，完成后恢复关闭 (写入序列={_adb_cmds21})")
+        check(s21.connected and s21.client is not None
+              and s21.client.agent_version_code == 13,
+              "升级后重建 v3 会话并校验版本达到 13")
+        check(reconn21 == [s21.key], "升级完成后触发重连回调刷新界面")
+        check(not P21.has_pending_adb_restore(c21.device_id, c21.cred.host),
+              "升级成功后清除待关闭 ADB 补偿记录")
+        check(not shell_calls21, "v3 会话恢复 ADB 成功时无需回退 ADB shell")
+        check(any("自动升级" in m for m in logs21), "自动升级过程写入运行日志")
+
+        # 失败冷却与手动重试
+        c22 = MockAgent()
+        c22.caps = {"jniRead": True, "versionCode": 12, "versionName": "2.0.0"}
+        c22.settings["adb_enabled"] = "0"
+        states22: list[tuple[str, str, str]] = []
+        fail22 = [True]
+        fail_upg22: list[int] = []
+
+        def _p22_upgrade(host, apk_path, port=5555, **kw):
+            fail_upg22.append(1)
+            if fail22[0]:
+                raise P21.ProvisionError("安装失败（模拟）")
+            c22.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+
+        P21.upgrade_agent_in_place = _p22_upgrade
+        mgr22 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: None,
+            agent_auto_upgrade=True,
+            agent_apk_provider=_p21_provider,
+            agent_upgrade_state=lambda k, st, m: states22.append((k, st, m)),
+        )
+        mgr22.sessions.clear()
+        mgr22.primary_id = None
+        s22 = mgr22.add_device(c22.cred)
+        mgr22.connect_all()
+        _d22 = time.monotonic() + 8.0
+        while time.monotonic() < _d22 and not any(st == "failed" for _, st, _ in states22):
+            pump(app, 0.05)
+        check(any(st == "failed" and "安装失败" in m for _, st, m in states22),
+              "原地安装失败时上报 failed 及原因")
+        check(c22.settings.get("adb_enabled") == "0"
+              and not P21.has_pending_adb_restore(c22.device_id, c22.cred.host),
+              "升级失败后仍恢复关闭 ADB 并清除补偿记录")
+        _n22 = len(fail_upg22)
+        mgr22._maybe_upgrade_agent(s22.key)   # 模拟再次重连时的自动检查
+        time.sleep(0.4)
+        check(len(fail_upg22) == _n22, "失败后同一设备/版本进入冷却，重连不重复尝试升级")
+        fail22[0] = False
+        mgr22.connect_one(s22.key)            # 手动重连：清冷却并允许立即重试
+        _d22b = time.monotonic() + 8.0
+        while time.monotonic() < _d22b and not any(st == "succeeded" for _, st, _ in states22):
+            pump(app, 0.05)
+        check(any(st == "succeeded" for _, st, _ in states22)
+              and len(fail_upg22) > _n22
+              and s22.client is not None and s22.client.agent_version_code == 13,
+              "手动重连清除失败冷却并允许重试升级成功")
+
+        # 旧版 Agent 不上报 versionCode：跳过且不检查/下载 APK
+        c23 = MockAgent()
+        c23.caps = {"jniRead": True}
+        calls23: list[int] = []
+        mgr23 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: None,
+            agent_auto_upgrade=True,
+            agent_apk_provider=lambda: (calls23.append(1), {
+                "version_code": 13, "version_name": "2.0.1", "path": "x"})[1],
+        )
+        mgr23.sessions.clear()
+        mgr23.primary_id = None
+        mgr23.add_device(c23.cred)
+        mgr23.connect_all()
+        time.sleep(0.4)
+        check(not calls23, "旧版 Agent 未上报 versionCode 时跳过自动升级且不检查 APK")
+
+        # 中断遗留补偿：存在待关闭 ADB 记录时，重连后自动写回 adb_enabled=0 并清除
+        c24 = MockAgent()
+        c24.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        c24.settings["adb_enabled"] = "1"
+        mgr24 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                               agent_auto_upgrade=False)
+        mgr24.sessions.clear()
+        mgr24.primary_id = None
+        P21.mark_pending_adb_restore(c24.device_id, c24.cred.host)
+        mgr24.add_device(c24.cred)
+        mgr24.connect_all()
+        time.sleep(0.3)
+        check(c24.settings.get("adb_enabled") == "0"
+              and not P21.has_pending_adb_restore(c24.device_id, c24.cred.host),
+              "升级/卸载中断遗留的关闭 ADB 补偿在重连后自动完成")
+    finally:
+        P21.connect_adb_with_retry = _orig_connect21
+        P21.upgrade_agent_in_place = _orig_upgrade21
+        P21.wait_tcp_port = _orig_wait21
+        P21.set_adb_enabled_via_shell = _orig_shell21
+        for _m in (mgr21, mgr22, mgr23, mgr24):
+            if _m is not None:
+                _m.close_all()
+                for _s in list(_m.sessions.values()):
+                    _m.remove_device(_s.key)
+        for _ag in (c21, c22, c23, c24):
+            if _ag is not None:
+                _ag.close()
+
+    # 22. 卸载显示器端 Agent（ADB 卸载 + 清理本机凭据 + 恢复 ADB + 界面状态）
+    print("\n=== 22. 卸载显示器端 Agent ===")
+    from core import provisioning as P22
+    from PyQt6.QtWidgets import QDialog as _QD22, QMessageBox as _QMB22
+    import ui.window as _W22
+
+    _orig_un22 = P22.uninstall_agent_via_adb
+    _orig_sh22 = P22.set_adb_enabled_via_shell
+    c30 = c31 = c32 = c33 = None
+    mgr30 = mgr31 = mgr32 = mgr33 = None
+    try:
+        # 22.1 在线且 ADB 关闭：临时开启 → 卸载 → 清凭据 → 经 ADB shell 恢复关闭
+        c30 = MockAgent()
+        c30.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        c30.settings["adb_enabled"] = "0"
+        un30: list[tuple[str, str, str]] = []
+        sh30: list[tuple[str, bool]] = []
+        logs30: list[str] = []
+
+        def _un30(host, package=P22.AGENT_PACKAGE, port=5555, **kw):
+            un30.append((host, package, c30.settings.get("adb_enabled")))
+
+        def _sh30(host, enabled, port=5555, **kw):
+            sh30.append((host, enabled))
+            c30.settings["adb_enabled"] = "1" if enabled else "0"
+            return True
+
+        P22.uninstall_agent_via_adb = _un30
+        P22.set_adb_enabled_via_shell = _sh30
+        mgr30 = DisplayManager(on_change=lambda k, s: None,
+                               on_log=lambda lv, m: logs30.append(m),
+                               agent_auto_upgrade=False)
+        mgr30.sessions.clear()
+        mgr30.primary_id = None
+        s30 = mgr30.add_device(c30.cred)
+        check(mgr30.connect_all() == {c30.device_id: True}, "卸载测试会话初始连接成功")
+        ok30, detail30 = mgr30.uninstall_agent(s30.key)
+        check(ok30, f"在线卸载 Agent 成功 ({detail30})")
+        check(un30 == [(c30.cred.host, P22.AGENT_PACKAGE, "1")],
+              "卸载前临时开启 ADB，并在 ADB 开启状态下执行卸载")
+        check(sh30 == [(c30.cred.host, False)] and c30.settings.get("adb_enabled") == "0",
+              "卸载完成后通过 ADB shell 恢复关闭网络调试")
+        check(not P22.has_pending_adb_restore(c30.device_id, c30.cred.host),
+              "卸载成功后清除待关闭 ADB 补偿记录")
+        check(not mgr30.sessions and mgr30.primary_id is None,
+              "卸载后移除本机会话与主显示器引用")
+        check(all(d.device_id != c30.device_id for d in load_devices()),
+              "卸载后清理本机配对凭据")
+        check(any("已卸载显示器" in m for m in logs30), "卸载成功写入运行日志")
+
+        # 22.2 卸载失败：保留会话/凭据，回滚恢复关闭 ADB 并清除补偿
+        c31 = MockAgent()
+        c31.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        c31.settings["adb_enabled"] = "0"
+        sh31: list[tuple[str, bool]] = []
+
+        def _un31(host, package=P22.AGENT_PACKAGE, port=5555, **kw):
+            raise P22.ProvisionError("ADB 连接失败（模拟）")
+
+        def _sh31(host, enabled, port=5555, **kw):
+            sh31.append((host, enabled))
+            return True
+
+        P22.uninstall_agent_via_adb = _un31
+        P22.set_adb_enabled_via_shell = _sh31
+        mgr31 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                               agent_auto_upgrade=False)
+        mgr31.sessions.clear()
+        mgr31.primary_id = None
+        s31 = mgr31.add_device(c31.cred)
+        mgr31.connect_all()
+        ok31, detail31 = mgr31.uninstall_agent(s31.key)
+        check(not ok31 and "ADB 连接失败" in detail31, "卸载失败返回错误说明")
+        check(s31.connected and s31.key in mgr31.sessions
+              and any(d.device_id == c31.device_id for d in load_devices()),
+              "卸载失败时保留会话连接与本机配对凭据")
+        check(c31.settings.get("adb_enabled") == "0" and not sh31,
+              "卸载失败时经当前会话恢复关闭 ADB，无需回退 ADB shell")
+        check(not P22.has_pending_adb_restore(c31.device_id, c31.cred.host),
+              "卸载失败恢复 ADB 后清除补偿记录")
+
+        # 22.3 ADB 原本已开启：不临时改动、不恢复
+        c32 = MockAgent()
+        c32.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        c32.settings["adb_enabled"] = "1"
+        un32: list[str] = []
+        sh32: list[tuple[str, bool]] = []
+
+        def _un32(host, package=P22.AGENT_PACKAGE, port=5555, **kw):
+            un32.append(c32.settings.get("adb_enabled"))
+
+        def _sh32(host, enabled, port=5555, **kw):
+            sh32.append((host, enabled))
+            return True
+
+        P22.uninstall_agent_via_adb = _un32
+        P22.set_adb_enabled_via_shell = _sh32
+        mgr32 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                               agent_auto_upgrade=False)
+        mgr32.sessions.clear()
+        mgr32.primary_id = None
+        s32 = mgr32.add_device(c32.cred)
+        mgr32.connect_all()
+        ok32, _ = mgr32.uninstall_agent(s32.key)
+        check(ok32 and un32 == ["1"] and not sh32
+              and not P22.has_pending_adb_restore(c32.device_id, c32.cred.host),
+              "ADB 原本开启时卸载不修改也不恢复 adb_enabled")
+
+        # 22.4 离线卸载：直接走 ADB，不触碰 adb_enabled
+        c33 = MockAgent()
+        c33.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        un33: list[str] = []
+
+        def _un33(host, package=P22.AGENT_PACKAGE, port=5555, **kw):
+            un33.append(host)
+
+        P22.uninstall_agent_via_adb = _un33
+        P22.set_adb_enabled_via_shell = _sh32
+        mgr33 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                               agent_auto_upgrade=False)
+        mgr33.sessions.clear()
+        mgr33.primary_id = None
+        s33 = mgr33.add_device(c33.cred)
+        ok33, _ = mgr33.uninstall_agent(s33.key)
+        check(ok33 and un33 == [c33.cred.host] and not mgr33.sessions
+              and all(d.device_id != c33.device_id for d in load_devices()),
+              "未连接状态也可通过 ADB 卸载并清理凭据")
+
+        # 22.5 升级进行中互斥
+        mgr34 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                               agent_auto_upgrade=False)
+        s34 = mgr34.add_device(c31.cred)   # 复用 c31 凭据（已在线？）仅测试互斥，不真正连接
+        with mgr34._lock:
+            mgr34._upgrade_in_progress.add(s34.key)
+        ok34, detail34 = mgr34.uninstall_agent(s34.key)
+        check(not ok34 and "升级" in detail34, "Agent 升级进行中时拒绝卸载")
+        with mgr34._lock:
+            mgr34._upgrade_in_progress.discard(s34.key)
+        mgr34.remove_device(s34.key)
+
+        # 22.6 主窗口界面：版本/升级状态显示、按钮可用性与确认/后台/结果流程
+        _prim_ui = win.manager.primary_session()
+        _saved_caps_ui = dict(_prim_ui.client.server_caps)
+        _o_confirm_ui = _W22.ConfirmDialog
+        _o_warn_ui = _QMB22.warning
+        _o_un_win = win.manager.uninstall_agent
+        _confirm_calls: list[tuple] = []
+        _un_calls_win: list[str] = []
+        _un_result = [True, "已卸载显示器「测试」上的 Agent 并清理本机配对凭据"]
+        _warns_ui: list[tuple] = []
+
+        class _FakeConfirmUI:
+            accept = True
+
+            def __init__(self, title, message, confirm_text="确定", danger=False, parent=None):
+                _confirm_calls.append((title, message, confirm_text, danger))
+
+            def exec(self):
+                return (_QD22.DialogCode.Accepted if _FakeConfirmUI.accept
+                        else _QD22.DialogCode.Rejected)
+
+        def _fake_un_win(k):
+            _un_calls_win.append(k)
+            return _un_result[0], _un_result[1]
+
+        try:
+            _W22.ConfirmDialog = _FakeConfirmUI
+            _QMB22.warning = staticmethod(
+                lambda *a, **k: (_warns_ui.append(a), _QMB22.StandardButton.Ok)[1])
+            win.manager.uninstall_agent = _fake_un_win
+
+            _prim_ui.client.server_caps["versionCode"] = 12
+            _prim_ui.client.server_caps["versionName"] = "2.0.0"
+            win._refresh_agent_info()
+            check(win.info_agent_version.text() == "2.0.0 (12)",
+                  f"设置页显示当前 Agent 版本 (text={win.info_agent_version.text()!r})")
+            _prim_ui.client.server_caps.clear()
+            win._refresh_agent_info()
+            check(win.info_agent_version.text() == "未知版本",
+                  "旧版 Agent 未上报 versionCode 时显示「未知版本」")
+
+            win._on_agent_upgrade_state(_prim_ui.key, "upgrading", "2.0.1 (13)")
+            check(win.info_agent_upgrade.text() == "升级中 → 2.0.1 (13)",
+                  f"设置页显示升级中状态 (text={win.info_agent_upgrade.text()!r})")
+            win._on_agent_upgrade_state(_prim_ui.key, "failed", "安装失败（模拟）")
+            check(win.info_agent_upgrade.text().startswith("失败：安装失败"),
+                  "设置页显示升级失败原因")
+            win._on_agent_upgrade_state(_prim_ui.key, "succeeded", "2.0.1 (13)")
+            check(win.info_agent_upgrade.text() == "已升级到 2.0.1 (13)",
+                  "设置页显示已升级目标版本")
+
+            check(win.btn_uninstall_agent.isEnabled(), "已配对显示器时卸载按钮可用")
+            win._uninstall_busy = True
+            win._refresh_agent_info()
+            check(not win.btn_uninstall_agent.isEnabled(), "卸载进行中禁用卸载按钮防重入")
+            win._uninstall_busy = False
+            win._refresh_agent_info()
+
+            _FakeConfirmUI.accept = False
+            win._uninstall_agent()
+            pump(app, 0.2)
+            check(len(_confirm_calls) == 1 and not _un_calls_win and not win._uninstall_busy,
+                  "取消确认对话框时不执行卸载")
+            check(_confirm_calls[0][3] is True, "卸载确认使用危险操作样式")
+
+            _FakeConfirmUI.accept = True
+            win._uninstall_agent()
+            _d22ui = time.monotonic() + 3.0
+            while time.monotonic() < _d22ui and (not _un_calls_win or win._uninstall_busy):
+                pump(app, 0.03)
+            check(_un_calls_win == [_prim_ui.key] and not win._uninstall_busy,
+                  "确认后在后台调用卸载并在完成后解锁界面")
+            check(win.info_agent_upgrade.text() == "—"
+                  and win._uninstall_busy is False,
+                  "卸载完成后清空该设备的升级状态显示")
+
+            _un_result[0], _un_result[1] = False, "ADB 连接失败（模拟）"
+            win._uninstall_agent()
+            _d22ui2 = time.monotonic() + 3.0
+            while time.monotonic() < _d22ui2 and (not _warns_ui or win._uninstall_busy):
+                pump(app, 0.03)
+            check(bool(_warns_ui) and not win._uninstall_busy
+                  and "卸载失败" in win.set_status.text(),
+                  "卸载失败时弹窗告警、更新状态栏并解锁按钮")
+        finally:
+            win.manager.uninstall_agent = _o_un_win
+            _W22.ConfirmDialog = _o_confirm_ui
+            _QMB22.warning = _o_warn_ui
+            _prim_ui.client.server_caps.clear()
+            _prim_ui.client.server_caps.update(_saved_caps_ui)
+            win._uninstall_busy = False
+            win._agent_upgrade_states.pop(_prim_ui.key, None)
+            win._refresh_agent_info()
+    finally:
+        P22.uninstall_agent_via_adb = _orig_un22
+        P22.set_adb_enabled_via_shell = _orig_sh22
+        for _m in (mgr30, mgr31, mgr32, mgr33):
+            if _m is not None:
+                _m.close_all()
+                for _s in list(_m.sessions.values()):
+                    _m.remove_device(_s.key)
+        for _ag in (c30, c31, c32, c33):
+            if _ag is not None:
+                _ag.close()
+
+    # 23. 主窗口 Esc 关闭快捷键
+    print("\n=== 23. 主窗口 Esc 关闭快捷键 ===")
+    from PyQt6.QtCore import Qt as _Qt23, QEvent as _QEvent23
+    from PyQt6.QtGui import QKeyEvent as _QKeyEvent23
+    from ui.window import escape_should_close as _esc23
+
+    _E23 = _Qt23.Key.Key_Escape
+    _NM23 = _Qt23.KeyboardModifier.NoModifier
+    check(_esc23(key=_E23, modifiers=_NM23)
+          and _esc23(key=_E23, modifiers=_Qt23.KeyboardModifier.KeypadModifier),
+          "无修饰键 Esc（含数字小键盘修饰）允许关闭主窗口")
+    check(all(not _esc23(key=_E23, modifiers=_m) for _m in (
+              _Qt23.KeyboardModifier.ControlModifier, _Qt23.KeyboardModifier.AltModifier,
+              _Qt23.KeyboardModifier.ShiftModifier, _Qt23.KeyboardModifier.MetaModifier)),
+          "Ctrl/Alt/Shift/Meta + Esc 不触发关闭")
+    check(not _esc23(key=_Qt23.Key.Key_Return, modifiers=_NM23),
+          "非 Esc 按键不触发关闭")
+    check(not _esc23(key=_E23, modifiers=_NM23, has_modal=True)
+          and not _esc23(key=_E23, modifiers=_NM23, has_popup=True),
+          "存在模态弹窗或弹出菜单时不关闭主窗口")
+    check(not _esc23(key=_E23, modifiers=_NM23, is_editing_text=True)
+          and not _esc23(key=_E23, modifiers=_NM23, is_recording_shortcut=True)
+          and not _esc23(key=_E23, modifiers=_NM23, is_auto_repeat=True),
+          "文本编辑、快捷键录制或按键连发时不关闭主窗口")
+
+    _closed23: list[int] = []
+    _o_fw23 = QApplication.focusWidget
+    _o_modal23 = QApplication.activeModalWidget
+    _o_popup23 = QApplication.activePopupWidget
+    win.close = lambda *a, **k: _closed23.append(1)
+    try:
+        def _ev23(key=_E23, mod=_NM23, auto=False):
+            return _QKeyEvent23(_QEvent23.Type.KeyPress, key, mod, "", auto)
+
+        _e23 = _ev23()
+        win.keyPressEvent(_e23)
+        check(_closed23 == [1] and _e23.isAccepted(), "主窗口无修饰键 Esc 触发关闭")
+        win.keyPressEvent(_ev23(mod=_Qt23.KeyboardModifier.ControlModifier))
+        win.keyPressEvent(_ev23(mod=_Qt23.KeyboardModifier.ShiftModifier))
+        win.keyPressEvent(_ev23(key=_Qt23.Key.Key_Return))
+        win.keyPressEvent(_ev23(auto=True))
+        check(len(_closed23) == 1, "带修饰键 / 非 Esc / 连发按键不关闭主窗口")
+        QApplication.focusWidget = staticmethod(lambda: win.set_host)
+        check(win._is_editing_text(), "焦点在地址输入框时识别为文本编辑")
+        win.keyPressEvent(_ev23())
+        check(len(_closed23) == 1, "文本编辑中 Esc 交给输入控件，不关闭主窗口")
+        QApplication.focusWidget = staticmethod(lambda: None)
+        QApplication.activeModalWidget = staticmethod(lambda: win)
+        win.keyPressEvent(_ev23())
+        QApplication.activeModalWidget = _o_modal23
+        QApplication.activePopupWidget = staticmethod(lambda: win)
+        win.keyPressEvent(_ev23())
+        QApplication.activePopupWidget = _o_popup23
+        check(len(_closed23) == 1, "模态弹窗 / 弹出菜单打开时 Esc 不关闭主窗口")
+        win.keyPressEvent(_ev23())
+        check(len(_closed23) == 2, "弹窗关闭后 Esc 恢复关闭主窗口")
+    finally:
+        win.__dict__.pop("close", None)
+        QApplication.focusWidget = _o_fw23
+        QApplication.activeModalWidget = _o_modal23
+        QApplication.activePopupWidget = _o_popup23
+
+    # 24. 单文件脱敏诊断日志导出
+    print("\n=== 24. 单文件脱敏诊断日志导出 ===")
+    from core import diagnostics as DIAG
+    from core.version import APP_VERSION as _APP_VER24
+    from datetime import datetime as _dt24, timedelta as _td24, timezone as _timezone24
+
+    _tok24 = "ab" * 32          # 64 位十六进制 Token
+    _dev24 = "cd" * 16          # 32 位十六进制 deviceId
+    _raw24 = (
+        f"token={_tok24} nonce=deadbeef proof:feedface password=hunter2 secret=s3cr3t\n"
+        f'{{"token":"{_tok24}","deviceId":"{_dev24}"}}\n'
+        "Authorization: Bearer top-secret-value\n"
+    )
+    _red24 = DIAG.LogRedactor.redact(_raw24)
+    check(all(x not in _red24 for x in (
+              _tok24, "deadbeef", "feedface", "hunter2", "s3cr3t", "top-secret-value")),
+          "脱敏：Token / nonce / proof / password / secret / Bearer 值均被替换")
+    check("token=<redacted>" in _red24 and "password=<redacted>" in _red24
+          and "Authorization: Bearer <redacted>" in _red24
+          and '"token":"<redacted>"' in _red24,
+          "脱敏：保留键名，仅替换敏感值")
+    _red3224 = DIAG.LogRedactor.redact(f"deviceId={_dev24} connected")
+    check(_dev24 not in _red3224 and "deviceId=cdcdcdcd…" in _red3224
+          and "connected" in _red3224,
+          "32 位十六进制标识仅保留前 8 位 + 省略号")
+    _home24 = str(Path.home())
+    _path24 = (f"path={_home24}\\AppData\\Roaming\\GProCopilotWin\\logs\\a.log\n"
+               "win=C:\\Users\\alice\\Desktop\\x.txt\n"
+               "mac=/Users/bob/Library/Logs/runtime.log\n"
+               "host=192.168.1.42 port=39876 model=G Pro 27U 2026")
+    _redp24 = DIAG.LogRedactor.redact(_path24)
+    check(_home24.lower() not in _redp24.lower()
+          and "C:\\Users\\alice" not in _redp24 and "/Users/bob" not in _redp24,
+          "脱敏：本机用户目录与 Windows / macOS 用户路径均被替换")
+    check("C:\\Users\\<redacted>\\AppData" in _redp24
+          and "C:\\Users\\<redacted>\\Desktop" in _redp24
+          and "/Users/<redacted>/Library" in _redp24,
+          "脱敏：保留目录层级结构，仅隐藏用户名")
+    check(all(k in _redp24 for k in ("192.168.1.42", "39876", "G Pro 27U 2026")),
+          "脱敏：保留 IP / 端口 / 显示器型号等排障信息")
+    check(DIAG.LogRedactor.masked_identifier(_dev24) == "cdcdcdcd…"
+          and DIAG.LogRedactor.masked_identifier("short") == "<redacted>"
+          and DIAG.LogRedactor.masked_identifier("") == "",
+          "标识掩码：正常 / 过短 / 空值")
+    _once24 = DIAG.LogRedactor.redact(f"token={_tok24} {_home24}\\x {_dev24}")
+    check(DIAG.LogRedactor.redact(_once24) == _once24, "脱敏幂等：重复导出不会破坏内容")
+    _sum24 = DIAG.LogRedactor.summary(f"line1 token={_tok24}\nline2", max_length=20)
+    check("\n" not in _sum24 and len(_sum24) <= 20 and _tok24 not in _sum24,
+          "summary() 单行化、脱敏并截断前缀")
+    _tail24 = DIAG.LogRedactor.tail(f"line1 token={_tok24}\nline2 😀😀", max_length=8)
+    check("\n" not in _tail24 and len(_tail24) <= 8 and _tail24.endswith("😀"),
+          "tail() 单行化、脱敏并按字符边界保留后缀")
+    check(DIAG.LogRedactor.truncate_utf8("a😀b", 3) == "a"
+          and len(DIAG.LogRedactor.truncate_utf8("😀😀", 8).encode("utf-8")) == 8,
+          "UTF-8 字节截断不破坏多字节字符")
+
+    _tz24 = _timezone24(_td24(hours=8))
+    _fixed24 = _dt24(2026, 12, 23, 12, 26, 40, tzinfo=_tz24).timestamp()
+    _snap24 = DIAG.LogExportSnapshot(
+        exported_at=_fixed24, app_version=_APP_VER24, app_build="1",
+        run_id="0123abcd", app_started_at=_fixed24 - 3600,
+        app_path=f"{_home24}\\GProCopilotWin.exe",
+        os_version="Windows-11", architecture="AMD64", model="Intel64",
+        saved_monitor_host="192.168.1.42", saved_monitor_port=39876,
+        saved_monitor_model="G Pro 27U 2026", saved_device_id=_dev24,
+        agent_version_code=12, agent_version_name="2.0.0",
+        agent_capability_summary="jniRead", bundled_agent_version_code=13,
+        agent_upgrade_state="idle", agent_uninstall_state="idle",
+        connection_status="已连接", reconnect_attempt=2,
+        pending_adb_restore=False,
+        last_failure_detail=f"token={_tok24} {_home24}\\secret",
+        autostart_status="已开启", sync_enabled=True, restore_on_connect=False,
+        screen_off_auto_wake=True, screen_off_auto_minutes=10, theme="system",
+        logger_lines=42, logger_disk_bytes=2048)
+    _rt24_lines = ["[00:00:00] [info] 普通信息"]
+    for _i24 in range(35):
+        _lvl24 = "warn" if _i24 % 2 == 0 else "error"
+        _rt24_lines.append(f"[00:00:{_i24:02d}] [{_lvl24}] 事件 {_i24}")
+    _rt24_lines.append(f"[00:01:00] [info] 尾部 token={_tok24} deviceId={_dev24}")
+    _rt24 = "\n".join(_rt24_lines) + "\n"
+    _rep24 = DIAG.LogExportBuilder.build(_snap24, _rt24, tz=_tz24)
+    check(_rep24.startswith("=== GPro Copilot Log Report ===\nExportedAt: ")
+          and "\n=== Environment ===\n" in _rep24
+          and "\n=== Recent Warnings & Errors (Latest 30) ===\n" in _rep24
+          and "\n=== Runtime Log ===\n" in _rep24,
+          "报告为报告头 / 环境 / 最近告警 / 运行日志三段式结构")
+    check("ExportedAt: 2026-12-23T12:26:40+08:00" in _rep24,
+          "报告时间带本地时区偏移")
+    _env24 = _rep24.split("=== Environment ===\n", 1)[1].split(
+        "\n=== Recent Warnings & Errors (Latest 30) ===\n", 1)[0]
+    check(all(p in _env24 for p in (
+              "App: ", "System: Windows-11 | AMD64 | Intel64", "Monitor: ",
+              "Agent: version=12", "Connection: status=已连接", "LastFailure: ",
+              "Preferences: autostart=已开启", "Logger: lines=42 | diskBytes=2048")),
+          "环境段包含 App / System / Monitor / Agent / Connection / LastFailure / Preferences / Logger")
+    check("deviceId=cdcdcdcd…" in _env24 and "runId=0123abcd" in _env24
+          and "uptime=3600s" in _env24 and "reconnectAttempt=2" in _env24,
+          "环境段包含 deviceId 掩码 / runId / uptime / reconnectAttempt")
+    _recent24 = _rep24.split("=== Recent Warnings & Errors (Latest 30) ===\n", 1)[1].split(
+        "\n=== Runtime Log ===\n", 1)[0]
+    _recent_lines24 = _recent24.splitlines()
+    check(len(_recent_lines24) == 30 and "事件 5" in _recent_lines24[0]
+          and "事件 34" in _recent_lines24[-1] and "普通信息" not in _recent24,
+          "最近告警段仅保留最后 30 条 WARN/ERROR（含小写级别）")
+    check(_tok24 not in _rep24 and _home24 not in _rep24
+          and "hunter2" not in _rep24 and _dev24 not in _rep24,
+          "整份报告最终出口统一脱敏（含环境段与运行日志）")
+    check(_rep24.endswith("\n")
+          and "尾部 token=<redacted> deviceId=cdcdcdcd…" in _rep24,
+          "运行日志段完整保留并对行内敏感值脱敏")
+
+    _out24 = TMP_HOME / "report" / "diag-report.txt"
+    DIAG.LogExportBuilder.write(f"raw token={_tok24} {_home24}\\x\n", _out24)
+    _out_txt24 = _out24.read_text(encoding="utf-8") if _out24.exists() else ""
+    check(_out24.exists() and _tok24 not in _out_txt24
+          and _home24 not in _out_txt24,
+          "write() 对原始文本兜底脱敏并写入文件")
+    check(not _out24.with_name(_out24.name + ".tmp").exists(),
+          "原子写入后不残留 .tmp 文件")
+    DIAG.LogExportBuilder.write_report(_snap24, _rt24, _out24, tz=_tz24)
+    check(_out24.read_text(encoding="utf-8").startswith("=== GPro Copilot Log Report ==="),
+          "write_report() 落盘完整诊断报告")
+
+    _snap_ui24 = DIAG.collect_snapshot(
+        win.manager, upgrade_states=win._agent_upgrade_states, logger=LOGGER)
+    _prim24 = win.manager.primary_session()
+    check(_snap_ui24.app_version == _APP_VER24 and _snap_ui24.os_version != "unknown"
+          and _snap_ui24.saved_monitor_host == _prim24.cred.host
+          and _snap_ui24.saved_device_id == _prim24.cred.device_id
+          and _snap_ui24.agent_version_code == _prim24.client.agent_version_code
+          and _snap_ui24.logger_lines > 0 and _snap_ui24.agent_upgrade_state == "idle",
+          "collect_snapshot() 采集版本 / 系统 / 当前显示器 / Agent / 日志统计")
+
+    from PyQt6.QtWidgets import QFileDialog as _QFD24, QMessageBox as _QMB24
+    _o_save24 = _QFD24.getSaveFileName
+    _o_warn24 = _QMB24.warning
+    _out_ui24 = TMP_HOME / "ui-export-report.txt"
+    _QFD24.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(_out_ui24), "文本文件 (*.txt)"))
+    _QMB24.warning = staticmethod(lambda *a, **k: _QMB24.StandardButton.Ok)
+    try:
+        win.log("info", f"敏感测试 token={_tok24} deviceId={_dev24} {_home24}\\secret.txt")
+        win._export_log()
+    finally:
+        _QFD24.getSaveFileName = _o_save24
+        _QMB24.warning = _o_warn24
+    _txt24 = _out_ui24.read_text(encoding="utf-8") if _out_ui24.exists() else ""
+    check(_out_ui24.exists() and _txt24.startswith("=== GPro Copilot Log Report ===")
+          and "=== Environment ===" in _txt24
+          and "=== Recent Warnings & Errors (Latest 30) ===" in _txt24
+          and "=== Runtime Log ===" in _txt24,
+          "设置页「导出日志…」生成三段式单文件诊断报告")
+    check(_tok24 not in _txt24 and _dev24 not in _txt24 and _home24 not in _txt24
+          and "敏感测试" in _txt24,
+          "界面导出报告对日志中的 Token / deviceId / 用户目录脱敏")
+    check("已导出" in win.set_status.text(),
+          f"导出成功更新状态栏 (text={win.set_status.text()!r})")
+
+    # 25. 连接加固：结构化错误 / 退避抖动 / 休眠唤醒探活 / 非重试错误停止重连
+    print("\n=== 25. 连接加固：结构化错误 / 退避抖动 / 休眠唤醒探活 ===")
+    from core.errors import (
+        classify_error as _cls25, STAGE_TCP_CONNECT as _TC25, STAGE_HELLO as _HL25,
+        STAGE_AUTH as _AU25, STAGE_REQUEST as _RQ25, STAGE_IDLE as _ID25)
+    from core.protocol import (
+        AgentClient as _AC25, RequestTimeout as _RT25, AuthenticationFailed as _AF25,
+        DeviceIdentityChanged as _DIC25, HandshakeTimeout as _HT25, ConnectionClosed as _CC25,
+        ProtocolError as _PE25, RequestRejected as _RR25)
+
+    _d_ref = _cls25(ConnectionRefusedError(10061, "refused"), _TC25)
+    check(_d_ref.category == "refused" and _d_ref.stage == "tcpConnect"
+          and _d_ref.retryable and _d_ref.log_summary.startswith(
+              "category=refused stage=tcpConnect"),
+          "错误分类：TCP 连接被拒 → refused / tcpConnect / 可重试")
+    check(_cls25(TimeoutError("timed out"), _TC25).category == "connectTimeout"
+          and _cls25(TimeoutError("timed out"), _HL25).category == "handshakeTimeout"
+          and _cls25(TimeoutError("timed out"), _AU25).category == "handshakeTimeout"
+          and _cls25(TimeoutError("timed out"), _RQ25).category == "requestTimeout",
+          "错误分类：不同阶段超时 → connectTimeout / handshakeTimeout / requestTimeout")
+    check(_cls25(_AF25("显示器端拒绝了配对令牌")).category == "authFailed"
+          and not _cls25(_AF25("显示器端拒绝了配对令牌")).retryable
+          and _cls25(_AF25("显示器端 Agent 尚未配对")).category == "serverUnpaired"
+          and not _cls25(_AF25("显示器端 Agent 尚未配对")).retryable,
+          "错误分类：令牌被拒 → authFailed；未配对 → serverUnpaired，均不可自动重试")
+    check(_cls25(_DIC25("显示器身份与已保存凭据不一致")).category == "identityChanged"
+          and not _cls25(_DIC25("x")).retryable,
+          "错误分类：显示器身份变化 → identityChanged 且不可重试")
+    check(_cls25(PermissionError("denied"), _TC25).category == "permissionDenied"
+          and not _cls25(PermissionError("denied"), _TC25).retryable,
+          "错误分类：权限被拒 → permissionDenied 且不可重试")
+
+    class _WsaNetUnreach25(OSError):
+        winerror = 10051
+
+    class _WsaHostUnreach25(OSError):
+        winerror = 10065
+
+    check(_cls25(_WsaNetUnreach25("net unreachable"), _TC25).category == "noRoute"
+          and _cls25(_WsaHostUnreach25("host unreachable"), _TC25).category == "unreachable"
+          and _cls25(OSError(0, "reset"), _ID25).category in ("other", "connectionClosed", "unreachable"),
+          "错误分类：WSAENETUNREACH → noRoute；WSAEHOSTUNREACH → unreachable")
+    check(_cls25(_RT25("命令 ping 超时")).category == "requestTimeout"
+          and _cls25(_RT25("命令 ping 超时")).stage == "request"
+          and _cls25(_RT25("命令 ping 超时")).retryable,
+          "错误分类：请求超时 → requestTimeout / request / 可重试")
+    check(_cls25(_RR25("unsupported light mode")).category == "requestRejected"
+          and not _cls25(_RR25("x")).retryable
+          and _cls25(_CC25("显示器端已断开连接")).category == "connectionClosed"
+          and _cls25(_PE25("响应不是合法 JSON")).category == "malformedResponse"
+          and _cls25(_PE25("响应不是合法 JSON")).retryable,
+          "错误分类：请求被拒不可重试；连接关闭 / 非法响应可重试")
+    _tok25 = "ab" * 32
+    _sum25 = _cls25(_CC25(f"closed token={_tok25}")).log_summary
+    check(_tok25 not in _sum25 and "category=connectionClosed" in _sum25
+          and "retryable=true" in _sum25 and "\n" not in _sum25,
+          "结构化错误摘要单行且自动脱敏 Token")
+    check("重新配对" in _cls25(_AF25("显示器端拒绝了配对令牌")).user_message
+          and "休眠" in _cls25(TimeoutError("x"), _TC25).user_message,
+          "错误分类提供面向用户的中文说明")
+
+    # 25.1 协议层按真实失败阶段生成结构化诊断
+    _srv_probe25 = socket.socket()
+    _srv_probe25.bind(("127.0.0.1", 0))
+    _free_port25 = _srv_probe25.getsockname()[1]
+    _srv_probe25.close()
+    _cli25a = _AC25("127.0.0.1", "aa" * 16, _tok25, port=_free_port25, handshake_timeout=0.5)
+    try:
+        _cli25a.connect()
+        _refused25 = False
+    except Exception:
+        _refused25 = True
+    check(_refused25 and _cli25a.last_failure_detail is not None
+          and _cli25a.last_failure_detail.category in ("refused", "connectTimeout")
+          and _cli25a.last_failure_detail.stage == "tcpConnect",
+          f"协议层：连接未监听端口 → refused / connectTimeout · tcpConnect "
+          f"({_cli25a.last_failure_detail})")
+
+    # 服务器接受连接但不发 hello → 握手（hello 阶段）超时
+    _srv_hs25 = socket.socket()
+    _srv_hs25.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _srv_hs25.bind(("127.0.0.1", 0))
+    _srv_hs25.listen(1)
+    _hs_port25 = _srv_hs25.getsockname()[1]
+    _hs_conns25 = []
+    def _hs_serve25():
+        try:
+            _srv_hs25.settimeout(3)
+            _c, _ = _srv_hs25.accept()
+            _hs_conns25.append(_c)
+            time.sleep(1.0)
+        except Exception:
+            pass
+        finally:
+            try:
+                _srv_hs25.close()
+            except OSError:
+                pass
+    threading.Thread(target=_hs_serve25, daemon=True).start()
+    _cli25b = _AC25("127.0.0.1", "ab" * 16, _tok25, port=_hs_port25, handshake_timeout=0.3)
+    try:
+        _cli25b.connect()
+        _hs_failed25 = False
+    except Exception:
+        _hs_failed25 = True
+    check(_hs_failed25 and _cli25b.last_failure_detail is not None
+          and _cli25b.last_failure_detail.category == "handshakeTimeout"
+          and _cli25b.last_failure_detail.stage == "hello",
+          "协议层：服务端不发送 hello → handshakeTimeout / hello")
+    for _c in _hs_conns25:
+        try:
+            _c.close()
+        except OSError:
+            pass
+
+    # 认证被拒 / 未配对 / 身份变化 / 握手超时阶段分类
+    def _run_hello_script25(dev_id, hello_obj, reply_mode=None, hold=0.0):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve():
+            try:
+                srv.settimeout(3)
+                conn, _ = srv.accept()
+                try:
+                    conn.settimeout(2)
+                    if hello_obj is not None:
+                        conn.sendall((json.dumps(hello_obj, separators=(",", ":")) + "\n").encode())
+                    if reply_mode is not None:
+                        buf = b""
+                        while b"\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if reply_mode == "ok":
+                            conn.sendall(b'{"t":"auth","ok":true}\n')
+                        elif reply_mode == "reject":
+                            conn.sendall(b'{"t":"auth","ok":false}\n')
+                    if hold:
+                        time.sleep(hold)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+        threading.Thread(target=serve, daemon=True).start()
+        return port
+
+    _dev25 = "ef" * 16
+    _nonce25 = "12" * 32
+    _p_rej25 = _run_hello_script25(
+        _dev25, {"t": "hello", "v": 3, "deviceId": _dev25, "nonce": _nonce25, "caps": {}}, "reject")
+    _cli25c = _AC25("127.0.0.1", _dev25, "cd" * 32, port=_p_rej25, handshake_timeout=1.0)
+    try:
+        _cli25c.connect()
+        _rej25 = False
+    except _AF25:
+        _rej25 = True
+    except Exception:
+        _rej25 = False
+    check(_rej25 and _cli25c.last_failure_detail is not None
+          and _cli25c.last_failure_detail.category == "authFailed"
+          and _cli25c.last_failure_detail.stage == "auth"
+          and not _cli25c.last_failure_detail.retryable,
+          "协议层：auth 被拒 → authFailed / auth / 不可重试")
+
+    _p_unp25 = _run_hello_script25(_dev25, {"error": "unpaired"})
+    _cli25d = _AC25("127.0.0.1", _dev25, "cd" * 32, port=_p_unp25, handshake_timeout=1.0)
+    try:
+        _cli25d.connect()
+        _unp25 = False
+    except _AF25:
+        _unp25 = True
+    except Exception:
+        _unp25 = False
+    check(_unp25 and _cli25d.last_failure_detail is not None
+          and _cli25d.last_failure_detail.category == "serverUnpaired"
+          and not _cli25d.last_failure_detail.retryable,
+          "协议层：显示器端未配对 → serverUnpaired / 不可重试")
+
+    _p_id25 = _run_hello_script25(
+        _dev25, {"t": "hello", "v": 3, "deviceId": "99" * 16, "nonce": _nonce25, "caps": {}})
+    _cli25e = _AC25("127.0.0.1", _dev25, "cd" * 32, port=_p_id25, handshake_timeout=1.0)
+    try:
+        _cli25e.connect()
+        _idc25 = False
+    except _DIC25:
+        _idc25 = True
+    except Exception:
+        _idc25 = False
+    check(_idc25 and _cli25e.last_failure_detail is not None
+          and _cli25e.last_failure_detail.category == "identityChanged"
+          and _cli25e.last_failure_detail.stage == "hello"
+          and not _cli25e.last_failure_detail.retryable,
+          "协议层：deviceId 不一致 → identityChanged / hello / 不可重试")
+
+    # 25.2 退避基线 + ±10% 抖动
+    _orig_backoff25 = DisplayManager.RECONNECT_BACKOFF
+    _mgr_j25 = None
+    _mgr_r25 = None
+    _mgr_w25 = None
+    _c25 = None
+    try:
+        _mgr_j25 = DisplayManager(on_change=lambda k, s: None, on_log=lambda lv, m: None,
+                                  agent_auto_upgrade=False)
+        check(tuple(DisplayManager.RECONNECT_BACKOFF) == (3.0, 8.0, 20.0, 60.0, 120.0),
+              "重连退避基线对齐上游 3 / 8 / 20 / 60 / 120 秒")
+        _samp25 = [_mgr_j25.reconnect_delay(0) for _ in range(80)]
+        check(all(3.0 * 0.9 <= s <= 3.0 * 1.1 for s in _samp25)
+              and len({round(s, 4) for s in _samp25}) > 5,
+              "退避等待叠加 ±10% 随机抖动且不越界")
+        check(all(120.0 * 0.9 <= _mgr_j25.reconnect_delay(i) <= 120.0 * 1.1
+                  for i in (4, 9, 50)),
+              "超过封顶次数后退避保持 120 秒封顶（含抖动）")
+
+        # 25.3 非重试错误（authFailed）停止自动重连
+        _p_rej_m25 = _run_hello_script25(
+            _dev25, {"t": "hello", "v": 3, "deviceId": _dev25, "nonce": _nonce25, "caps": {}},
+            "reject", hold=0.5)
+        _rlogs25: list[str] = []
+        _rstat25: list[str] = []
+        _mgr_r25 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: _rlogs25.append(m),
+            on_status=_rstat25.append,
+            agent_auto_upgrade=False)
+        _mgr_r25.sessions.clear()
+        _mgr_r25.primary_id = None
+        _cred25 = AgentCredentials(host="127.0.0.1", device_id=_dev25,
+                                   token="cd" * 32, port=_p_rej_m25,
+                                   device_model="Mock G Pro 27U", alias="坏凭据显示器")
+        _s_r25 = _mgr_r25.add_device(_cred25)
+        _ok_r25 = _mgr_r25.connect_one(_s_r25.key)
+        time.sleep(0.5)
+        check(not _ok_r25 and not _s_r25.want_connected and not _s_r25.connected,
+              "认证被拒后停止自动重连（不进入后台重试）")
+        check(_s_r25.last_error_detail is not None
+              and _s_r25.last_error_detail.category == "authFailed"
+              and _s_r25.status.startswith("无法自动重连"),
+              "认证被拒后会话保留结构化错误与不可重连状态")
+        check(_s_r25.key not in _mgr_r25._reconnect_stop
+              and any("category=authFailed" in m for m in _rlogs25)
+              and any("无法自动重连" in m and "重新配对" in m for m in _rstat25),
+              "非重试错误写入诊断日志与状态提示，不再调度重连线程")
+        _mgr_r25.remove_device(_s_r25.key)
+
+        # 25.4 休眠唤醒：健康探活成功；僵死连接拆掉重建；待重连会话立即尝试
+        DisplayManager.RECONNECT_BACKOFF = (0.15, 0.2, 0.25, 0.3, 0.3)
+        _c25 = MockAgent()
+        _c25.caps = {"jniRead": True, "versionCode": 13, "versionName": "2.0.1"}
+        _wlogs25: list[str] = []
+        _mgr_w25 = DisplayManager(
+            on_change=lambda k, s: None,
+            on_log=lambda lv, m: _wlogs25.append(m),
+            agent_auto_upgrade=False)
+        _mgr_w25.sessions.clear()
+        _mgr_w25.primary_id = None
+        _s_w25 = _mgr_w25.add_device(_c25.cred)
+        check(_mgr_w25.connect_all() == {_c25.device_id: True}, "唤醒探活测试会话初始连接成功")
+        _cli_w25 = _s_w25.client
+        _mgr_w25.handle_system_wake(timeout=1.0)
+        _dw25 = time.monotonic() + 2.0
+        while time.monotonic() < _dw25 and not any("探活正常" in m for m in _wlogs25):
+            time.sleep(0.03)
+        check(any("系统唤醒：探活 1 条已连接会话" in m for m in _wlogs25)
+              and any("探活正常" in m for m in _wlogs25)
+              and _s_w25.connected and _s_w25.client is _cli_w25
+              and _mgr_w25.last_wake_at is not None,
+              "唤醒后对健康连接 ping 探活成功且不断开连接")
+
+        # 僵死连接：显示器端不回应 ping → 探活超时 → 拆掉旧连接并自动重连
+        _c25.drop_ping = True
+        _mgr_w25.handle_system_wake(timeout=0.25)
+        _dw25 = time.monotonic() + 3.0
+        while time.monotonic() < _dw25 and not any("探活失败" in m for m in _wlogs25):
+            time.sleep(0.03)
+        check(any("探活失败" in m and "category=requestTimeout" in m for m in _wlogs25),
+              "僵死后唤醒：ping 超时归类 requestTimeout 并记录探活失败")
+        _dw25 = time.monotonic() + 5.0
+        while time.monotonic() < _dw25 and not (
+                _s_w25.connected and _s_w25.client is not _cli_w25):
+            time.sleep(0.05)
+        check(_s_w25.connected and _s_w25.client is not _cli_w25
+              and _s_w25.last_error_detail is None,
+              "僵死连接被拆除后自动重建会话")
+        _c25.drop_ping = False
+
+        # 已断开、正在退避等待的会话：唤醒后跳过等待立即重连
+        DisplayManager.RECONNECT_BACKOFF = (5.0, 8.0, 20.0, 60.0, 120.0)
+        _wlogs25.clear()
+        _c25.drop_clients()
+        _dw25 = time.monotonic() + 3.0
+        while time.monotonic() < _dw25 and (_s_w25.connected or not _s_w25.last_error_detail):
+            pump(app, 0.03)
+        check(not _s_w25.connected and any("连接中断诊断" in m for m in _wlogs25),
+              "物理断开后记录连接中断诊断并进入退避等待")
+        _t0_25 = time.monotonic()
+        _mgr_w25.handle_system_wake(timeout=0.3)
+        _dw25 = time.monotonic() + 3.0
+        while time.monotonic() < _dw25 and not _s_w25.connected:
+            time.sleep(0.03)
+        check(_s_w25.connected and (time.monotonic() - _t0_25) < 2.5
+              and any("立即重连 1 条待连接会话" in m for m in _wlogs25),
+              "休眠唤醒跳过退避等待，立即重连待连接会话 (<2.5s)")
+
+        # Windows 电源广播映射与主窗口处理
+        from ui.window import power_broadcast_action as _pba25
+        check(_pba25(0x0004) == "suspend" and _pba25(0x0007) == "resume"
+              and _pba25(0x0011) == "resume" and _pba25(0x0012) == "resume"
+              and _pba25(0x1234) is None,
+              "WM_POWERBROADCAST 子类型映射：suspend / resume / 忽略其它")
+        _calls25: list[str] = []
+        _o_sleep25 = win.manager.note_system_sleep
+        _o_wake25 = win.manager.handle_system_wake
+        win.manager.note_system_sleep = lambda: _calls25.append("sleep")
+        win.manager.handle_system_wake = lambda *a, **k: _calls25.append("wake")
+        try:
+            win._handle_power_broadcast(0x0004)
+            check(_calls25 == ["sleep"], "主窗口收到挂起广播 → 记录休眠时间")
+            win._handle_power_broadcast(0x0012)
+            pump(app, 0.2)
+            check(_calls25 == ["sleep", "wake"], "主窗口收到恢复广播 → 触发唤醒探活")
+            win._handle_power_broadcast(0x9999)
+            pump(app, 0.1)
+            check(_calls25 == ["sleep", "wake"], "无关电源广播不触发探活")
+        finally:
+            win.manager.note_system_sleep = _o_sleep25
+            win.manager.handle_system_wake = _o_wake25
+    finally:
+        DisplayManager.RECONNECT_BACKOFF = _orig_backoff25
+        for _m25 in (_mgr_j25, _mgr_r25, _mgr_w25):
+            if _m25 is not None:
+                _m25.close_all()
+                for _s25 in list(_m25.sessions.values()):
+                    _m25.remove_device(_s25.key)
+        if _c25 is not None:
+            _c25.close()
 
     # 还原默认设置并清理
     s_obj = load_settings()

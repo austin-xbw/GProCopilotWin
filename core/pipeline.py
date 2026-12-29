@@ -12,7 +12,10 @@ from typing import Any, Callable, Optional
 from . import catalog as C
 from .credentials import load_settings
 from .protocol import AgentClient, StateEvent
-from .snapshot import AUDIO_FIELDS, LIGHT_FIELDS, Snapshot, compare_values
+from .snapshot import (
+    AUDIO_FIELDS, LIGHT_FIELDS, Snapshot, compare_values,
+    reconcile_last_non_zero_volume,
+)
 
 
 class ControllerError(Exception):
@@ -31,6 +34,7 @@ class MonitorController:
         self._subscribed = False
         self._capabilities: dict[str, Any] = {}
         self._last_notify_sig: Optional[tuple] = None
+        self._volume_epoch = 0          # 音量/静音写入代次：防止慢回读覆盖较新写入
 
         self.client.set_handlers(
             event_handler=self._on_state_event,
@@ -60,22 +64,28 @@ class MonitorController:
                 pass
 
     def _on_state_event(self, ev: StateEvent) -> None:
-        updates: dict[str, Any] = {}
-        if ev.volume is not None:
-            updates["volume"] = ev.volume
-        if ev.muted is not None:
-            updates["muted"] = ev.muted
-        if ev.backlight is not None:
-            updates["backlight"] = ev.backlight
-        if ev.last_non_zero_volume is not None:
-            updates["last_non_zero_volume"] = ev.last_non_zero_volume
-        if updates:
-            with self._lock:
-                self.snapshot.update(updates)
-            self._notify()
+        if (ev.volume is None and ev.muted is None and ev.backlight is None
+                and ev.last_non_zero_volume is None):
+            return
+        with self._lock:
+            snap = self.snapshot
+            if ev.volume is not None:
+                snap.volume = ev.volume
+            if ev.muted is not None:
+                snap.muted = ev.muted
+            if ev.backlight is not None:
+                snap.backlight = ev.backlight
+            # 仅 volume 随事件到达才算确认；只更新 muted 时不能拿旧 volume=0 误清记忆
+            snap.last_non_zero_volume = reconcile_last_non_zero_volume(
+                snap.last_non_zero_volume, snap.volume, snap.muted,
+                reported=ev.last_non_zero_volume, volume_confirmed=ev.volume is not None)
+        self._notify()
 
     def _on_failure(self, exc: Exception) -> None:
         self._subscribed = False
+        with self._lock:
+            # 断连后清空静音前记忆，防止重连到另一台显示器时串扰
+            self.snapshot.last_non_zero_volume = None
         self._log("error", f"与显示器的连接中断：{exc}")
         if self.on_disconnect:
             try:
@@ -169,14 +179,12 @@ class MonitorController:
 
             if scope in ("overview", "audio"):
                 try:
+                    vol_epoch = self._volume_epoch
                     st = self.fetch_state()
                     with self._lock:
-                        for key, attr in (("volume", "volume"), ("muted", "muted"),
-                                          ("backlight", "backlight")):
-                            if key in st:
-                                setattr(self.snapshot, attr, st[key])
-                        if isinstance(st.get("lastNonZeroVolume"), int):
-                            self.snapshot.last_non_zero_volume = st["lastNonZeroVolume"]
+                        # 状态回读可能是慢响应：期间若已有新的音量/静音写入，丢弃旧值
+                        if vol_epoch == self._volume_epoch:
+                            self._apply_state_locked(st)
                 except Exception as exc:
                     self._log("warn", f"状态读取失败：{exc}")
 
@@ -258,25 +266,80 @@ class MonitorController:
         self._notify()
         return body
 
-    def set_volume(self, value: int, unmute: bool = False) -> dict[str, Any]:
-        body = self._req("volume.set", {"value": max(0, min(100, int(value))), "unmute": unmute})
-        return self._apply_state_body(body)
+    @staticmethod
+    def _is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def _apply_state_locked(self, body: dict[str, Any], *,
+                            explicit_zero: bool = False) -> None:
+        """在已持锁状态下把设备状态体合入快照并维护静音前音量记忆。"""
+        snap = self.snapshot
+        has_volume = self._is_int(body.get("volume"))
+        if has_volume:
+            snap.volume = body["volume"]
+        if isinstance(body.get("muted"), bool):
+            snap.muted = body["muted"]
+        if self._is_int(body.get("backlight")):
+            snap.backlight = body["backlight"]
+        if explicit_zero:
+            # 显式把音量写到 0 并成功：清空记忆（即使设备同时回报 muted=true）
+            snap.last_non_zero_volume = None
+        else:
+            snap.last_non_zero_volume = reconcile_last_non_zero_volume(
+                snap.last_non_zero_volume, snap.volume, snap.muted,
+                reported=body.get("lastNonZeroVolume"),
+                volume_confirmed=has_volume)
+
+    def _apply_state_body(self, body: dict[str, Any], *,
+                          explicit_zero: bool = False) -> dict[str, Any]:
+        with self._lock:
+            self._apply_state_locked(body, explicit_zero=explicit_zero)
+        self._notify()
+        return body
+
+    def set_volume(self, value: int, unmute: Optional[bool] = None) -> dict[str, Any]:
+        """设置音量。静音状态下调音量自动携带 unmute=true（拖动音量即取消静音）。"""
+        value = max(0, min(100, int(value)))
+        with self._lock:
+            was_muted = self.snapshot.muted is True
+        if unmute is None:
+            unmute = was_muted
+        body = dict(self._req("volume.set", {"value": value, "unmute": bool(unmute)}))
+        # 响应缺字段时用请求意图补齐本地快照，避免界面回落到旧值
+        if not self._is_int(body.get("volume")):
+            body["volume"] = value
+        if unmute and not isinstance(body.get("muted"), bool):
+            body["muted"] = False
+        with self._lock:
+            self._volume_epoch += 1
+        return self._apply_state_body(body, explicit_zero=(value == 0))
 
     def set_muted(self, muted: bool) -> dict[str, Any]:
-        body = self._req("volume.mute", {"muted": bool(muted)})
-        return self._apply_state_body(body)
+        body = dict(self._req("volume.mute", {"muted": bool(muted)}))
+        if not isinstance(body.get("muted"), bool):
+            body["muted"] = bool(muted)
+        with self._lock:
+            self._volume_epoch += 1
+        result = self._apply_state_body(body)
+        if not muted:
+            # 旧版 Agent 取消静音后音量可能异步恢复：稍后回读一次真实状态（不阻塞调用方）
+            threading.Timer(0.25, self._refresh_volume_state).start()
+        return result
 
-    def _apply_state_body(self, body: dict[str, Any]) -> dict[str, Any]:
-        updates: dict[str, Any] = {}
-        for k, attr in (("volume", "volume"), ("muted", "muted"),
-                        ("backlight", "backlight"), ("lastNonZeroVolume", "last_non_zero_volume")):
-            if k in body:
-                updates[attr] = body[k]
-        if updates:
-            with self._lock:
-                self.snapshot.update(updates)
-            self._notify()
-        return body
+    def _refresh_volume_state(self) -> None:
+        if not self.client.is_authenticated:
+            return
+        with self._lock:
+            epoch = self._volume_epoch
+        try:
+            state = self.fetch_state()
+        except Exception:
+            return
+        with self._lock:
+            if epoch != self._volume_epoch or not isinstance(state, dict):
+                return
+            self._apply_state_locked(state)
+        self._notify()
 
     def _read_input_source(self) -> Optional[int]:
         try:

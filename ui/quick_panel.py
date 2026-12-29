@@ -764,7 +764,7 @@ class QuickPanel(QWidget):
             self.mode_hint.setText(C.SCENE_LABELS.get(snap.picture_mode, "—"))
             self.ext_bright.set_value(snap.backlight)
             self.contrast.set_value(snap.contrast)
-            self.volume.set_value(snap.volume)
+            self.volume.set_value(snap.effective_volume)
             self.mute_btn.setText("取消静音" if snap.muted else "静音")
             if DM.resolved_display_mode() == "laptop":
                 self.builtin_bright.set_value(self._builtin_level)

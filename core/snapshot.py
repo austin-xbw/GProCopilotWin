@@ -28,6 +28,44 @@ def _parse_int(raw: Any) -> int | None:
         return None
 
 
+def normalize_non_zero_volume(value: Any) -> int | None:
+    """规范化设备/持久化上报的静音前音量：仅正数有效，其余视为未知。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def reconcile_last_non_zero_volume(current: int | None, volume: int | None,
+                                   muted: bool | None, reported: Any = None,
+                                   volume_confirmed: bool = True) -> int | None:
+    """按最新设备状态计算新的静音前音量记忆（对照 Mac VolumeMemory.reconcile）。
+
+    - volume > 0 记录；
+    - muted == True && volume == 0 保留（设备上报有效时可由 reported 补充）；
+    - muted == False && volume == 0 且音量已被确认时清空；
+    - volume_confirmed == False（本批只更新了 muted，音量仍是旧快照）或字段不完整时
+      保留本地记忆，绝不用旧值误清空。
+    """
+    reported_value = normalize_non_zero_volume(reported)
+    if isinstance(volume, int) and not isinstance(volume, bool) and volume > 0:
+        return volume
+    if volume_confirmed and muted is False and volume == 0:
+        return None
+    if muted is True:
+        return reported_value if reported_value is not None else current
+    return reported_value if reported_value is not None else current
+
+
+def effective_volume(volume: int | None, muted: bool | None,
+                     remembered: int | None) -> int | None:
+    """静音态有效显示值：优先静音前记忆；取消静音后音量尚未恢复时也用记忆兜底防闪 0。"""
+    if muted is True:
+        return remembered if remembered is not None else volume
+    if muted is False and volume == 0 and remembered:
+        return remembered
+    return volume
+
+
 AUDIO_FIELDS = {
     "volume", "muted", "sound_mode", "audio_output_device",
     "dap_surround", "dap_dialogue_enhance", "dap_bass_enhance",
@@ -170,6 +208,11 @@ class Snapshot:
             return None
         raw = self.game_preset_raw if self.game_preset_raw is not None else self.preset_scenario
         return C.game_preset_from_mtk(raw) if raw is not None else None
+
+    @property
+    def effective_volume(self) -> int | None:
+        """界面/步进使用的有效音量：静音或取消静音恢复中优先使用静音前记忆。"""
+        return effective_volume(self.volume, self.muted, self.last_non_zero_volume)
 
     @property
     def eq_levels(self) -> list[int | None]:

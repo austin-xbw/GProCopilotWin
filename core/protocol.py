@@ -19,6 +19,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from .errors import (
+    CAT_REQUEST_TIMEOUT, DiagnosticErrorDetail, STAGE_AUTH, STAGE_HELLO, STAGE_IDLE,
+    STAGE_REQUEST, STAGE_TCP_CONNECT, classify_error,
+)
+
 AGENT_PORT = 39876
 DEBUG_PORT = 39877
 MAX_LINE_BYTES = 1024 * 1024
@@ -135,6 +140,9 @@ class AgentClient:
         self.handshake_timeout = handshake_timeout
         self.request_timeout = request_timeout
         self.server_caps: dict[str, Any] = {}
+        # 结构化失败诊断：最近一次连接 / 断线失败发生的阶段与分类
+        self._stage = STAGE_IDLE
+        self.last_failure_detail: Optional[DiagnosticErrorDetail] = None
 
         self._sock: Optional[socket.socket] = None
         self._recv_buf = bytearray()      # 跨 _recv_line 保留未消费的粘包字节
@@ -170,6 +178,19 @@ class AgentClient:
         with self._state_lock:
             return self._authenticated and not self._closing
 
+    @property
+    def agent_version_code(self) -> int:
+        """握手 caps.versionCode；旧版 Agent 未上报时返回 0（不参与自动升级判断）。"""
+        value = self.server_caps.get("versionCode")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return 0
+
+    @property
+    def agent_version_name(self) -> str:
+        value = self.server_caps.get("versionName")
+        return value if isinstance(value, str) else ""
+
     def _emit_log(self, level: str, msg: str) -> None:
         if self._log:
             try:
@@ -185,6 +206,8 @@ class AgentClient:
             self._pending.clear()
         self._hb_stop.clear()
         self._last_rx = time.monotonic()
+        self.last_failure_detail = None
+        self._stage = STAGE_TCP_CONNECT
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(self.handshake_timeout)
@@ -201,13 +224,16 @@ class AgentClient:
             self._sock = sock
             self._recv_buf.clear()
             self._handshake()
-        except Exception:
+        except Exception as exc:
+            self.last_failure_detail = classify_error(exc, self._stage)
             sock.close()
             self._sock = None
             raise
 
         with self._state_lock:
             self._authenticated = True
+        self._stage = STAGE_IDLE
+        self.last_failure_detail = None
         sock.settimeout(None)
         self._reader = threading.Thread(target=self._read_loop, daemon=True, name="gpro-agent-reader")
         self._reader.start()
@@ -247,12 +273,19 @@ class AgentClient:
                 with self._state_lock:
                     busy = bool(self._pending)
                 if not busy:
-                    self.abort(ProtocolError("心跳超时：显示器端无响应"))
+                    msg = "心跳超时：显示器端无响应"
+                    self.last_failure_detail = DiagnosticErrorDetail(
+                        category=CAT_REQUEST_TIMEOUT, stage=STAGE_IDLE,
+                        detail=msg, retryable=True)
+                    self.abort(ProtocolError(msg))
                     return
 
     def abort(self, failure: Optional[Exception] = None) -> None:
         """主动判定连接不可用：触发 failure_handler 并关闭套接字。"""
-        self._shutdown(failure or ConnectionClosed("连接已中止"))
+        err = failure or ConnectionClosed("连接已中止")
+        if self.last_failure_detail is None:
+            self.last_failure_detail = classify_error(err, STAGE_IDLE)
+        self._shutdown(err)
 
     def _recv_line(self) -> str:
         assert self._sock is not None
@@ -279,6 +312,7 @@ class AgentClient:
         self._sock.sendall((line + "\n").encode("utf-8"))
 
     def _handshake(self) -> None:
+        self._stage = STAGE_HELLO
         hello = self._recv_json()
         if hello.get("error") == "unpaired":
             raise AuthenticationFailed("显示器端 Agent 尚未配对")
@@ -294,6 +328,7 @@ class AgentClient:
             raise ProtocolError("hello.nonce 无效")
         self.server_caps = hello.get("caps") if isinstance(hello.get("caps"), dict) else {}
 
+        self._stage = STAGE_AUTH
         proof = hmac.new(self.token, bytes.fromhex(nonce_hex), hashlib.sha256).hexdigest()
         self._send_line(json.dumps({"t": "auth", "proof": proof}, separators=(",", ":")))
 
@@ -334,6 +369,8 @@ class AgentClient:
             except Exception as exc:
                 with self._state_lock:
                     self._pending.pop(req_id, None)
+                if self.last_failure_detail is None:
+                    self.last_failure_detail = classify_error(exc, STAGE_REQUEST)
                 self._shutdown(exc)
                 raise
 
@@ -361,6 +398,11 @@ class AgentClient:
         except Exception as exc:
             if not self._closing:
                 failure = exc
+                with self._state_lock:
+                    busy = bool(self._pending)
+                if self.last_failure_detail is None:
+                    self.last_failure_detail = classify_error(
+                        exc, STAGE_REQUEST if busy else STAGE_IDLE)
         finally:
             self._shutdown(failure)
 

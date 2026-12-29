@@ -301,9 +301,11 @@ class AutomationEngine:
     # 这里只需低频回读设备以发现 OSD/遥控器等外部改动，避免每 3 秒轮询导致界面反复刷新
     ENFORCE_INTERVAL = 12.0
 
-    def __init__(self, manager, on_log: Optional[Callable[[str, str], None]] = None):
+    def __init__(self, manager, on_log: Optional[Callable[[str, str], None]] = None,
+                 on_profile_applied: Optional[Callable[[str], None]] = None):
         self.manager = manager
         self.on_log = on_log
+        self.on_profile_applied = on_profile_applied
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_fired: dict[str, str] = {}
@@ -322,6 +324,14 @@ class AutomationEngine:
         if self.on_log:
             try:
                 self.on_log(level, msg)
+            except Exception:
+                pass
+
+    def _notify_profile_applied(self, name: str) -> None:
+        """预设套用成功后通知界面（手动 / 定时 / 启动恢复 / 重连共用）。"""
+        if self.on_profile_applied:
+            try:
+                self.on_profile_applied(name)
             except Exception:
                 pass
 
@@ -657,6 +667,14 @@ class AutomationEngine:
         if results and all(v is None for v in results.values()):
             scope = "全部显示器" if len(results) > 1 else "显示器"
             self._log("info", f"已应用画质方案「{profile.name}」到 {scope}")
+            try:
+                settings = load_settings()
+                if settings.get("active_profile_name") != profile.name:
+                    settings["active_profile_name"] = profile.name
+                    save_settings(settings)
+            except Exception:
+                pass
+            self._notify_profile_applied(profile.name)
         return results
 
     @staticmethod

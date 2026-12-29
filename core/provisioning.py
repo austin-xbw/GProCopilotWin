@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -20,20 +22,27 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-from .credentials import APP_DIR, AgentCredentials, clear_credentials, save_credentials
+from .credentials import (
+    APP_DIR, AgentCredentials, clear_credentials, load_settings, save_credentials,
+    save_settings,
+)
 
 AGENT_PACKAGE = "com.silencelee.agent"
 AGENT_SERVICE = "com.silencelee.agent.AgentService"
+AGENT_PORT = 39876
 PAIRING_ACTION = "com.silencelee.gprocopilot.agent.IMPORT_PAIRING"
 PAIRING_RECEIVER = "com.silencelee.agent.PairingReceiver"
 AGENT_APK_BASE = "https://github.com/silence1422/GProCopilotAgent/releases/latest/download"
 AGENT_APK_RELEASE = f"{AGENT_APK_BASE}/GProCopilotAgent.apk"
 AGENT_APK_SHA256 = f"{AGENT_APK_BASE}/GProCopilotAgent.apk.sha256"
+AGENT_RELEASE_API = "https://api.github.com/repos/silence1422/GProCopilotAgent/releases/latest"
 ADB_ZIP_URL = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 ADB_CACHE = APP_DIR / "runtime" / "platform-tools" / "adb.exe"
 APK_CACHE = APP_DIR / "runtime" / "GProCopilotAgent.apk"
+APK_META = APP_DIR / "runtime" / "GProCopilotAgent.meta.json"
+AGENT_APK_CHECK_INTERVAL = 24 * 3600.0  # 自动检查最新 APK 的最小间隔（秒）
 
 # 显示器端为 Android 14（API 34）；低于该版本的设备（如老 Android 电视 4.2）装不上 Agent
 MONITOR_MIN_SDK = 30
@@ -254,37 +263,280 @@ def download_adb(progress: Optional[Callable[[str], None]] = None) -> str:
     return str(ADB_CACHE)
 
 
-def download_agent_apk(progress: Optional[Callable[[str], None]] = None) -> str:
-    if APK_CACHE.exists() and APK_CACHE.stat().st_size > 10_000:
-        return str(APK_CACHE)
-    APK_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = APK_CACHE.with_suffix(".apk.tmp")
+# ── APK 版本解析（二进制 AndroidManifest.xml / AXML）─────────────────────
+ANDROID_VERSION_CODE_RES_ID = 0x0101021B
+ANDROID_VERSION_NAME_RES_ID = 0x0101021C
+
+
+def _decode_len8(data: bytes, pos: int) -> tuple[int, int]:
+    first = data[pos]
+    if first & 0x80:
+        return ((first & 0x7F) << 8) | data[pos + 1], pos + 2
+    return first, pos + 1
+
+
+def _decode_len16(data: bytes, pos: int) -> tuple[int, int]:
+    first = struct.unpack_from("<H", data, pos)[0]
+    if first & 0x8000:
+        second = struct.unpack_from("<H", data, pos + 2)[0]
+        return ((first & 0x7FFF) << 16) | second, pos + 4
+    return first, pos + 2
+
+
+def _parse_string_pool(chunk: bytes) -> list[str]:
+    if len(chunk) < 28:
+        return []
+    string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from(
+        "<IIIII", chunk, 8)
+    if string_count <= 0 or 28 + string_count * 4 > len(chunk):
+        return []
+    utf8 = bool(flags & 0x100)
+    offsets = struct.unpack_from(f"<{string_count}I", chunk, 28)
+    out: list[str] = []
+    for off in offsets:
+        p = strings_start + off
+        try:
+            if utf8:
+                _u16len, p = _decode_len8(chunk, p)
+                byte_len, p = _decode_len8(chunk, p)
+                out.append(chunk[p:p + byte_len].decode("utf-8", errors="replace"))
+            else:
+                char_len, p = _decode_len16(chunk, p)
+                out.append(chunk[p:p + char_len * 2].decode("utf-16le", errors="replace"))
+        except Exception:
+            out.append("")
+    return out
+
+
+def parse_apk_version(apk_path: str | Path) -> Optional[tuple[int, str]]:
+    """解析 APK 内二进制 AndroidManifest.xml，返回 (versionCode, versionName)。"""
+    try:
+        with zipfile.ZipFile(apk_path) as zf:
+            data = zf.read("AndroidManifest.xml")
+    except Exception:
+        return None
+    try:
+        if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0x0003:
+            return None
+        total = min(struct.unpack_from("<I", data, 4)[0], len(data))
+        strings: list[str] = []
+        res_ids: list[int] = []
+        pos = 8
+        while pos + 8 <= total:
+            ctype, hsize, csize = struct.unpack_from("<HHI", data, pos)
+            if csize < 8 or pos + csize > total:
+                break
+            chunk = data[pos:pos + csize]
+            if ctype == 0x0001:  # XML string pool
+                strings = _parse_string_pool(chunk)
+            elif ctype == 0x0180:  # XML resource map
+                count = max(0, (csize - hsize) // 4)
+                res_ids = list(struct.unpack_from(f"<{count}I", data, pos + hsize))
+            elif ctype == 0x0102:  # XML start element
+                _ns_idx, name_idx = struct.unpack_from("<II", data, pos + 16)
+                el_name = strings[name_idx] if 0 <= name_idx < len(strings) else ""
+                if el_name == "manifest":
+                    attr_start, attr_size, attr_count = struct.unpack_from(
+                        "<HHH", data, pos + 24)
+                    base = pos + 16 + attr_start
+                    version_code = 0
+                    version_name = ""
+                    for i in range(attr_count):
+                        off = base + i * attr_size
+                        if attr_size < 20 or off + 20 > total:
+                            break
+                        _ns, a_name, raw_val = struct.unpack_from("<III", data, off)
+                        _t_size, _res0, _dtype, t_data = struct.unpack_from(
+                            "<HBBI", data, off + 12)
+                        res_id = res_ids[a_name] if 0 <= a_name < len(res_ids) else 0
+                        aname = strings[a_name] if 0 <= a_name < len(strings) else ""
+                        if (res_id == ANDROID_VERSION_CODE_RES_ID
+                                or aname == "versionCode"):
+                            if raw_val != 0xFFFFFFFF and 0 <= raw_val < len(strings):
+                                try:
+                                    version_code = int(strings[raw_val])
+                                except ValueError:
+                                    version_code = 0
+                            if not version_code:
+                                version_code = int(t_data)
+                        elif (res_id == ANDROID_VERSION_NAME_RES_ID
+                                or aname == "versionName"):
+                            idx = raw_val if raw_val != 0xFFFFFFFF else t_data
+                            if 0 <= idx < len(strings):
+                                version_name = strings[idx]
+                    return (version_code, version_name) if version_code > 0 else None
+            pos += csize
+    except Exception:
+        return None
+    return None
+
+
+def _apk_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(256 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_apk_meta() -> dict[str, Any]:
+    try:
+        obj = json.loads(APK_META.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_apk_meta(meta: dict[str, Any]) -> None:
+    try:
+        APK_META.parent.mkdir(parents=True, exist_ok=True)
+        tmp = APK_META.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, APK_META)
+    except OSError:
+        pass
+
+
+def cached_agent_apk_info() -> Optional[dict[str, Any]]:
+    """返回本地缓存 APK 的版本信息（path / version_code / version_name / sha256 / tag）。"""
+    if not APK_CACHE.exists() or APK_CACHE.stat().st_size < 10_000:
+        return None
+    meta = _load_apk_meta()
+    sha = _apk_sha256(APK_CACHE)
+    if not (meta.get("version_code") and meta.get("sha256") == sha):
+        parsed = parse_apk_version(APK_CACHE)
+        if not parsed:
+            return None
+        meta = {"version_code": int(parsed[0]), "version_name": parsed[1],
+                "sha256": sha, "tag": "", "checked_at": 0.0}
+        _save_apk_meta(meta)
+    info = dict(meta)
+    info["path"] = str(APK_CACHE)
+    return info
+
+
+def fetch_latest_agent_release(timeout: float = 8.0) -> Optional[dict[str, str]]:
+    """查询 GitHub 最新 release，返回 {tag, url, sha256}；网络不可达返回 None。"""
+    try:
+        req = urllib.request.Request(
+            AGENT_RELEASE_API,
+            headers={"User-Agent": "GProCopilotWin",
+                     "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    tag = str(obj.get("tag_name") or "")
+    url = ""
+    digest = ""
+    for asset in obj.get("assets") or []:
+        if isinstance(asset, dict) and asset.get("name") == "GProCopilotAgent.apk":
+            url = str(asset.get("browser_download_url") or "")
+            digest = str(asset.get("digest") or "")
+            break
+    if not url:
+        url = AGENT_APK_RELEASE
+    if digest.lower().startswith("sha256:"):
+        digest = digest.split(":", 1)[1].strip().lower()
+    else:
+        digest = ""
+    return {"tag": tag, "url": url, "sha256": digest}
+
+
+def _download_apk(url: str, tmp: Path, expected_sha256: str = "",
+                  progress: Optional[Callable[[str], None]] = None) -> str:
+    """下载 APK 到 tmp 并校验 SHA-256，返回实际摘要；失败抛 ProvisionError。"""
+    tmp.parent.mkdir(parents=True, exist_ok=True)
     if progress:
         progress("正在下载显示器端 Agent APK…")
     try:
-        req = urllib.request.Request(AGENT_APK_RELEASE, headers={"User-Agent": "GProCopilotWin"})
+        req = urllib.request.Request(url, headers={"User-Agent": "GProCopilotWin"})
         with urllib.request.urlopen(req, timeout=90) as resp, open(tmp, "wb") as f:
             while chunk := resp.read(256 * 1024):
                 f.write(chunk)
         if tmp.stat().st_size < 10_000:
             raise ProvisionError("下载的 Agent APK 异常过小")
-        # 校验官方 SHA-256，防止下载损坏或被替换
-        try:
-            sha_req = urllib.request.Request(AGENT_APK_SHA256, headers={"User-Agent": "GProCopilotWin"})
-            with urllib.request.urlopen(sha_req, timeout=20) as r:
-                expected = r.read().decode("utf-8").split()[0].lower()
-            digest = hashlib.sha256(tmp.read_bytes()).hexdigest().lower()
-            if digest != expected:
-                raise ProvisionError(f"Agent APK 校验失败：期望 {expected[:12]}…，实际 {digest[:12]}…")
-        except ProvisionError:
-            raise
-        except Exception:
-            pass  # 校验文件不可达时仍允许安装，但保留体积检查
-        os.replace(tmp, APK_CACHE)
+        actual = _apk_sha256(tmp)
+        expected = (expected_sha256 or "").strip().lower()
+        if not expected and url == AGENT_APK_RELEASE:
+            # 兼容没有 asset digest 的响应：回退读取 latest 的 .sha256 文件；不可达不阻断
+            try:
+                sha_req = urllib.request.Request(
+                    AGENT_APK_SHA256, headers={"User-Agent": "GProCopilotWin"})
+                with urllib.request.urlopen(sha_req, timeout=20) as r:
+                    expected = r.read().decode("utf-8").split()[0].lower()
+            except Exception:
+                expected = ""
+        if expected and actual != expected:
+            raise ProvisionError(
+                f"Agent APK 校验失败：期望 {expected[:12]}…，实际 {actual[:12]}…")
+        return actual
     except Exception as exc:
         tmp.unlink(missing_ok=True)
+        if isinstance(exc, ProvisionError):
+            raise
         raise ProvisionError(f"下载 Agent APK 失败：{exc}") from exc
+
+
+def download_agent_apk(progress: Optional[Callable[[str], None]] = None) -> str:
+    """返回可安装的本地 Agent APK；缓存缺失/无效时下载最新版本。"""
+    if cached_agent_apk_info() is not None:
+        return str(APK_CACHE)
+    tmp = APK_CACHE.with_suffix(".apk.tmp")
+    sha = _download_apk(AGENT_APK_RELEASE, tmp, progress=progress)
+    os.replace(tmp, APK_CACHE)
+    parsed = parse_apk_version(APK_CACHE)
+    if parsed:
+        _save_apk_meta({"version_code": int(parsed[0]), "version_name": parsed[1],
+                        "sha256": sha, "tag": "", "checked_at": time.time()})
     return str(APK_CACHE)
+
+
+def ensure_agent_apk_up_to_date(progress: Optional[Callable[[str], None]] = None,
+                                force: bool = False) -> Optional[dict[str, Any]]:
+    """检查最新 release 是否有更新的 Agent APK，返回目标版本信息（离线时回退缓存）。
+
+    - 上次检查在 AGENT_APK_CHECK_INTERVAL 内时直接使用缓存，不访问网络；
+    - GitHub 不可达时沿用已有缓存（可能为 None）；
+    - 下载并校验成功后原子替换缓存 APK 与 meta。
+    """
+    cur = cached_agent_apk_info()
+    now = time.time()
+    if (cur and not force
+            and now - float(cur.get("checked_at") or 0.0) < AGENT_APK_CHECK_INTERVAL):
+        return cur
+    rel = fetch_latest_agent_release()
+    if not rel:
+        return cur
+    tag = rel.get("tag") or ""
+    digest = (rel.get("sha256") or "").lower()
+    if cur and cur.get("version_code"):
+        if (tag and cur.get("tag") == tag) or (digest and cur.get("sha256") == digest):
+            updated = dict(cur)
+            updated["checked_at"] = now
+            _save_apk_meta({k: updated.get(k) for k in
+                            ("version_code", "version_name", "sha256", "tag", "checked_at")})
+            return updated
+    tmp = APK_CACHE.with_suffix(".apk.tmp")
+    try:
+        sha = _download_apk(rel.get("url") or AGENT_APK_RELEASE, tmp,
+                            expected_sha256=digest, progress=progress)
+    except Exception:
+        return cur
+    parsed = parse_apk_version(tmp)
+    if not parsed or parsed[0] <= 0:
+        tmp.unlink(missing_ok=True)
+        return cur
+    os.replace(tmp, APK_CACHE)
+    meta = {"version_code": int(parsed[0]), "version_name": parsed[1],
+            "sha256": sha, "tag": tag, "checked_at": now}
+    _save_apk_meta(meta)
+    info = dict(meta)
+    info["path"] = str(APK_CACHE)
+    return info
 
 
 class AdbRunner:
@@ -323,6 +575,274 @@ class AdbRunner:
 
     def disconnect(self, serial: str) -> None:
         self.run(["disconnect", serial], timeout=4.0)
+
+
+_ADB_TRANSPORT_FAILURES = (
+    "error: closed", "device offline", "device not found", "cannot connect",
+    "connection refused", "broken pipe", "protocol fault", "more than one device",
+    "no devices/emulators found",
+)
+
+
+def _adb_transport_failure(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _ADB_TRANSPORT_FAILURES)
+
+
+def _tail_summary(text: str, max_len: int = 200) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned[-max_len:]
+
+
+def wait_tcp_port(host: str, port: int = AGENT_PORT, timeout: float = 4.0,
+                  interval: float = 0.2) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+
+
+def connect_adb_with_retry(host: str, port: int = 5555, initial_delay: float = 0.45,
+                           retry_interval: float = 0.5, timeout: float = 9.0,
+                           runner: Optional["AdbRunner"] = None) -> tuple[bool, int, str]:
+    """带退避重试的 adb connect，吸收临时开启 adb_enabled=1 后 adbd 启动竞态。
+
+    返回 (是否连接成功, 尝试次数, 最后状态/输出摘要)。
+    """
+    if runner is None:
+        try:
+            runner = AdbRunner(locate_adb())
+        except ProvisionError:
+            return False, 0, "no_tool"
+    target = f"{host}:{port}"
+    if initial_delay > 0:
+        time.sleep(initial_delay)
+    deadline = time.monotonic() + timeout
+    attempts = 0
+    last_state = "unknown"
+    while True:
+        attempts += 1
+        _, conn_out = runner.run(["connect", target], timeout=5.0)
+        _, state_out = runner.run(["-s", target, "get-state"], timeout=3.0)
+        state = (state_out or "").strip().lower()
+        if state == "device":
+            return True, attempts, "device"
+        if state:
+            last_state = state.splitlines()[0][:80]
+        else:
+            last_state = _tail_summary(conn_out, 80) or "unknown"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(retry_interval)
+    return False, attempts, last_state
+
+
+def _is_package_installed(runner: "AdbRunner", serial: str, package: str = AGENT_PACKAGE) -> bool:
+    _, out = runner.run(["-s", serial, "shell", f"pm path {package}"], timeout=8.0)
+    return (out or "").strip().startswith("package:")
+
+
+def _package_pids(runner: "AdbRunner", serial: str, package: str = AGENT_PACKAGE) -> list[str]:
+    _, out = runner.run(["-s", serial, "shell", f"pidof {package}"], timeout=5.0)
+    return [p for p in (out or "").split() if p.isdigit()]
+
+
+def upgrade_agent_in_place(host: str, apk_path: str, port: int = 5555,
+                           package: str = AGENT_PACKAGE,
+                           runner: Optional["AdbRunner"] = None) -> None:
+    """保留凭据的原地覆盖安装：install -r -d → 恢复权限/保活 → 启动服务并等待监听。
+
+    不执行 pm clear / 卸载 / 重新配对，显示器端 agent_token.json 与 device_id 保持不变。
+    失败抛 ProvisionError。
+    """
+    if runner is None:
+        runner = AdbRunner(locate_adb())
+    serial = f"{host}:{port}"
+    try:
+        _, state_out = runner.run(["-s", serial, "get-state"], timeout=5.0)
+        state = (state_out or "").strip().lower()
+        if state != "device":
+            raise ProvisionError(f"ADB 未连接（{state.splitlines()[0] if state else 'unknown'}）")
+        if not os.path.exists(apk_path):
+            raise ProvisionError("找不到本地 Agent APK")
+
+        ok_install = False
+        last_out = ""
+        for attempt in range(2):
+            code, out = runner.run(["-s", serial, "install", "-r", "-d", apk_path], timeout=120.0)
+            last_out = out
+            if code == 0 and "success" in (out or "").lower():
+                ok_install = True
+                break
+            if attempt == 0 and _adb_transport_failure(out):
+                connect_adb_with_retry(host, port, initial_delay=0.3, retry_interval=0.5,
+                                       timeout=6.0, runner=runner)
+                time.sleep(1.0)
+                continue
+            break
+        if not ok_install:
+            # 兜底：push 到 /data/local/tmp 后 pm install
+            remote = "/data/local/tmp/GProCopilotAgent.apk"
+            code, out = runner.run(["-s", serial, "push", apk_path, remote], timeout=60.0)
+            if code == 0 and not _adb_transport_failure(out):
+                code, out = runner.run(
+                    ["-s", serial, "shell", f"pm install -r -d {remote}"], timeout=90.0)
+                if code == 0 and "success" in (out or "").lower():
+                    ok_install = True
+                last_out = out
+            runner.run(["-s", serial, "shell", f"rm -f {remote}"], timeout=10.0)
+        if not ok_install:
+            raise ProvisionError("Agent 安装失败：" + (_tail_summary(last_out) or "无响应"))
+        if not _is_package_installed(runner, serial, package):
+            raise ProvisionError("Agent 安装后未找到应用包")
+
+        runner.shell(serial, f"pm grant {package} android.permission.WRITE_SECURE_SETTINGS")
+        runner.shell(serial, f"pm grant {package} android.permission.POST_NOTIFICATIONS")
+        _harden_agent_autostart(runner, serial)
+        code, out = runner.run(
+            ["-s", serial, "shell",
+             f"am start-foreground-service -n {package}/{AGENT_SERVICE}"],
+            timeout=10.0,
+        )
+        low = (out or "").lower()
+        if code != 0 or "error" in low or "does not exist" in low:
+            raise ProvisionError("Agent 启动失败：" + (_tail_summary(out, 120) or "无响应"))
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            if _package_pids(runner, serial, package):
+                break
+            time.sleep(0.3)
+        if not _package_pids(runner, serial, package):
+            raise ProvisionError("Agent 未能启动（未检测到进程）")
+        if not wait_tcp_port(host, AGENT_PORT, timeout=5.0):
+            raise ProvisionError("Agent 启动后未监听 TCP 端口")
+    finally:
+        try:
+            runner.run(["disconnect", serial], timeout=4.0)
+        except Exception:
+            pass
+
+
+def set_adb_enabled_via_shell(host: str, enabled: bool, port: int = 5555,
+                              runner: Optional["AdbRunner"] = None) -> bool:
+    """兜底通过 ADB shell 写入 global adb_enabled（仅在 v3 会话不可用时使用）。"""
+    if runner is None:
+        try:
+            runner = AdbRunner(locate_adb())
+        except ProvisionError:
+            return False
+    serial = f"{host}:{port}"
+    try:
+        _, state_out = runner.run(["-s", serial, "get-state"], timeout=4.0)
+        if (state_out or "").strip().lower() != "device":
+            ok, _attempts, _state = connect_adb_with_retry(
+                host, port, initial_delay=0.2, retry_interval=0.4, timeout=5.0, runner=runner)
+            if not ok:
+                return False
+        code, out = runner.run(
+            ["-s", serial, "shell",
+             f"settings put global adb_enabled {'1' if enabled else '0'}"],
+            timeout=10.0,
+        )
+        low = (out or "").lower()
+        rejected = ("unauthorized", "permission denial", "securityexception",
+                    "security exception", "unknown command", "device not found",
+                    "device offline", "cannot connect", "connection refused")
+        if any(m in low for m in rejected):
+            return False
+        if code == 0:
+            return True
+        if not enabled:
+            # 关闭 adb_enabled 会让 adbd 立即退出：连接切断属于预期结果
+            drop = ("error: closed", "broken pipe", "connection reset", "transport closed",
+                    "connection closed", "adb: closed")
+            return any(m in low for m in drop)
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            runner.run(["disconnect", serial], timeout=4.0)
+        except Exception:
+            pass
+
+
+def uninstall_agent_via_adb(host: str, package: str = AGENT_PACKAGE, port: int = 5555,
+                            runner: Optional["AdbRunner"] = None) -> None:
+    """通过无线 ADB 卸载显示器端 Agent（停进程 → 卸载 APK → 清理配对文件/残留 APK）。
+
+    需要显示器已开启网络 ADB；失败抛 ProvisionError。
+    """
+    if runner is None:
+        runner = AdbRunner(locate_adb())
+    serial = f"{host}:{port}"
+    try:
+        ok, _attempts, state = connect_adb_with_retry(
+            host, port, initial_delay=0.2, retry_interval=0.5, timeout=8.0, runner=runner)
+        if not ok:
+            raise ProvisionError(f"无法连接到显示器（ADB：{state or 'unknown'}）")
+        runner.run(["-s", serial, "shell", f"am force-stop {package}"], timeout=10.0)
+        code, out = runner.run(["-s", serial, "uninstall", package], timeout=30.0)
+        low = (out or "").lower()
+        already_removed = "not installed" in low or "unknown package" in low
+        if not (already_removed or (code == 0 and "success" in low)):
+            # force-stop 会把包留在 stopped 状态；卸载失败时尽量重启，避免无法直接控制
+            try:
+                runner.run(
+                    ["-s", serial, "shell",
+                     f"am start-foreground-service -n {package}/{AGENT_SERVICE}"],
+                    timeout=8.0)
+            except Exception:
+                pass
+            raise ProvisionError(
+                "卸载显示器端 Agent 失败：" + (_tail_summary(out) or "无响应"))
+        runner.run(
+            ["-s", serial, "shell",
+             f"rm -rf /sdcard/Android/data/{package} /data/local/tmp/GProCopilotAgent.apk"],
+            timeout=15.0)
+    finally:
+        try:
+            runner.run(["disconnect", serial], timeout=4.0)
+        except Exception:
+            pass
+
+
+def _pending_adb_map() -> dict[str, str]:
+    raw = load_settings().get("pending_adb_restore")
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def mark_pending_adb_restore(device_id: str, host: str) -> None:
+    """持久化「原 adb_enabled=0，升级/卸载后需恢复关闭」补偿记录。"""
+    s = load_settings()
+    m = _pending_adb_map()
+    m[device_id.lower()] = host
+    s["pending_adb_restore"] = m
+    save_settings(s)
+
+
+def has_pending_adb_restore(device_id: str, host: str) -> bool:
+    return _pending_adb_map().get((device_id or "").lower()) == host
+
+
+def clear_pending_adb_restore(device_id: str, host: str) -> None:
+    s = load_settings()
+    m = _pending_adb_map()
+    if m.get((device_id or "").lower()) != host:
+        return
+    m.pop((device_id or "").lower(), None)
+    if m:
+        s["pending_adb_restore"] = m
+    else:
+        s.pop("pending_adb_restore", None)
+    save_settings(s)
 
 
 def _harden_agent_autostart(runner: "AdbRunner", serial: str) -> None:

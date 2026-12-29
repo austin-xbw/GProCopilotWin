@@ -16,8 +16,10 @@ from typing import Callable, Optional
 from PyQt6.QtCore import Qt, QSize, QThread, QTime, QTimer, QObject, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -27,6 +29,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -71,8 +74,11 @@ class UiBridge(QObject):
     log_arrived = pyqtSignal(str, str)
     status_arrived = pyqtSignal(str)
     reconnected = pyqtSignal(str)
+    preset_applied = pyqtSignal(str)
     hdr_arrived = pyqtSignal(object)
     hdr_busy = pyqtSignal(bool)
+    agent_upgrade = pyqtSignal(str, str, str)
+    agent_uninstalled = pyqtSignal(str, bool, str)
 
 
 class ProfileDialog(AppleDialog):
@@ -360,6 +366,47 @@ PAGES = [
 ]
 PAGE_ICONS = {p[0]: p[4] for p in PAGES}
 
+# 主窗口 Esc 关闭键：仅无修饰键（CapsLock / NumLock 等锁键不阻挡）
+_ESCAPE_BLOCKING_MODIFIERS = (
+    Qt.KeyboardModifier.ControlModifier
+    | Qt.KeyboardModifier.AltModifier
+    | Qt.KeyboardModifier.ShiftModifier
+    | Qt.KeyboardModifier.MetaModifier
+)
+
+
+# Windows 电源广播（WM_POWERBROADCAST）子类型
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMECRITICAL = 0x0011
+PBT_APMRESUMEAUTOMATIC = 0x0012
+
+
+def power_broadcast_action(wparam: int) -> Optional[str]:
+    """把 WM_POWERBROADCAST 的 wParam 映射为 suspend / resume / None。"""
+    if wparam == PBT_APMSUSPEND:
+        return "suspend"
+    if wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMECRITICAL, PBT_APMRESUMEAUTOMATIC):
+        return "resume"
+    return None
+
+
+def escape_should_close(*, key: int, modifiers, has_modal: bool = False,
+                        has_popup: bool = False, is_editing_text: bool = False,
+                        is_recording_shortcut: bool = False,
+                        is_auto_repeat: bool = False) -> bool:
+    """主窗口无修饰键 Esc 关闭快捷键的纯判定（对齐上游 MainWindowEscapeShortcut）。
+
+    存在模态弹窗 / 弹出菜单 / 文本编辑 / 快捷键录制或按键连发时，Esc 交给对应
+    控件处理，不关闭主窗口。
+    """
+    if key != Qt.Key.Key_Escape or is_auto_repeat:
+        return False
+    if modifiers & _ESCAPE_BLOCKING_MODIFIERS:
+        return False
+    return not (has_modal or has_popup or is_editing_text or is_recording_shortcut)
+
 
 class MainWindow(QWidget):
     def __init__(self, icon: Optional[QIcon] = None):
@@ -375,9 +422,18 @@ class MainWindow(QWidget):
         self._worker: Optional[Worker] = None
         self._pages: dict[str, QScrollArea] = {}
         self._syncing = False
+        self._agent_upgrade_states: dict[str, tuple[str, str]] = {}
+        self._uninstall_busy = False
         self._hud = None
         self._tray = None
         self._active_preset_name = "未使用预设"
+        try:
+            _saved_active = str(load_settings().get("active_profile_name") or "").strip()
+            if _saved_active and any(
+                    p.name == _saved_active for p in AUTO.load_profiles()):
+                self._active_preset_name = _saved_active
+        except Exception:
+            pass
         self._ov_mode_domain: Optional[bool] = None
         self._dark = self._is_dark()
         self._win_hdr_state = None
@@ -410,8 +466,11 @@ class MainWindow(QWidget):
         self.bridge.log_arrived.connect(self._append_log)
         self.bridge.status_arrived.connect(self._on_monitor_status)
         self.bridge.reconnected.connect(self._on_monitor_reconnected)
+        self.bridge.preset_applied.connect(self._on_profile_applied)
         self.bridge.hdr_arrived.connect(self._on_windows_hdr_state)
         self.bridge.hdr_busy.connect(self._on_windows_hdr_busy)
+        self.bridge.agent_upgrade.connect(self._on_agent_upgrade_state)
+        self.bridge.agent_uninstalled.connect(self._on_uninstall_done)
         self._cmd_queue: queue.Queue = queue.Queue()
         self._cmd_timers: dict[str, QTimer] = {}
         self._pending_commands: dict[str, Callable] = {}
@@ -422,9 +481,11 @@ class MainWindow(QWidget):
             on_log=lambda lv, m: self.log(lv, m),
             on_status=lambda m: self.bridge.status_arrived.emit(m),
             on_reconnected=lambda k: self.bridge.reconnected.emit(k),
+            agent_upgrade_state=lambda k, st, m: self.bridge.agent_upgrade.emit(k, st, m),
         )
         self.automation: Optional[AUTO.AutomationEngine] = AUTO.AutomationEngine(
-            self.manager, lambda lv, m: self.log(lv, m))
+            self.manager, lambda lv, m: self.log(lv, m),
+            lambda name: self.bridge.preset_applied.emit(name))
         self.automation.start()
 
         self._build_shell()
@@ -1133,6 +1194,112 @@ class MainWindow(QWidget):
                 except Exception as exc:
                     self.log("warn", f"重连后恢复自动化预设失败：{exc}")
             threading.Thread(target=work, daemon=True, name="gpro-reconnect-restore").start()
+
+    # ── 显示器端 Agent 版本 / 自动升级 / 卸载 ───────────────────────────
+    @pyqtSlot(str, str, str)
+    def _on_agent_upgrade_state(self, key: str, state: str, message: str) -> None:
+        self._agent_upgrade_states[key] = (state, message)
+        self._refresh_agent_info()
+
+    def _refresh_agent_info(self) -> None:
+        """刷新设置页的 Agent 版本 / 升级状态与卸载按钮可用性。"""
+        if not hasattr(self, "info_agent_version"):
+            return
+        primary = self._primary_device_session()
+        ver_text = "—"
+        upg_text = "—"
+        upg_tip = ""
+        if primary is not None:
+            cli = primary.client if primary.connected else None
+            code = int(getattr(cli, "agent_version_code", 0) or 0) if cli else 0
+            name = str(getattr(cli, "agent_version_name", "") or "") if cli else ""
+            if code > 0:
+                ver_text = f"{name} ({code})" if name else f"versionCode {code}"
+            elif cli is not None:
+                ver_text = "未知版本"
+            st = self._agent_upgrade_states.get(primary.key)
+            if st:
+                state, msg = st
+                if state == "upgrading":
+                    upg_text = f"升级中 → {msg}" if msg else "升级中…"
+                elif state == "succeeded":
+                    upg_text = f"已升级到 {msg}" if msg else "已升级"
+                elif state == "failed":
+                    upg_text = f"失败：{msg[:90]}" if msg else "失败"
+                else:
+                    upg_text = msg or state
+                upg_tip = msg or ""
+        self.info_agent_version.setText(ver_text)
+        self.info_agent_upgrade.setText(upg_text)
+        self.info_agent_upgrade.setToolTip(upg_tip)
+        if hasattr(self, "btn_uninstall_agent"):
+            self.btn_uninstall_agent.setEnabled(
+                primary is not None and not self._uninstall_busy)
+
+    def _uninstall_agent(self, key: Optional[str] = None) -> None:
+        """卸载指定（默认主）显示器的 Agent，并清理本机配对凭据。"""
+        if self._uninstall_busy:
+            return
+        if key is None:
+            sess = self._primary_device_session()
+        else:
+            sess = self.manager.sessions.get(key)
+        if sess is None:
+            QMessageBox.information(self, "提示", "尚未配对显示器，无需卸载")
+            return
+        label = sess.label
+        dlg = ConfirmDialog(
+            "卸载显示器端 Agent",
+            f"确定卸载「{label}」上的显示器端 Agent 吗？\n\n"
+            "将同时清理本机保存的配对凭据；卸载后需重新配对才能继续控制该显示器。\n"
+            "过程中会临时开启显示器网络调试，完成后自动恢复关闭。",
+            "卸载 Agent", danger=True, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._uninstall_busy = True
+        self._refresh_agent_info()
+        self.log("info", f"开始卸载显示器「{label}」上的 Agent…")
+        self.set_status.setText(f"正在卸载「{label}」上的 Agent，请勿断电或关闭显示器…")
+
+        def work():
+            try:
+                ok, msg = self.manager.uninstall_agent(sess.key)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            self.bridge.agent_uninstalled.emit(sess.key, bool(ok), str(msg or ""))
+
+        threading.Thread(target=work, daemon=True, name="gpro-uninstall-agent").start()
+
+    @pyqtSlot(str, bool, str)
+    def _on_uninstall_done(self, key: str, ok: bool, msg: str) -> None:
+        self._uninstall_busy = False
+        if not ok:
+            self.log("error", f"卸载显示器端 Agent 失败：{msg}")
+            self.set_status.setText(f"卸载失败：{msg}")
+            self._refresh_agent_info()
+            QMessageBox.warning(self, "卸载失败", msg or "未知错误")
+            return
+        self._agent_upgrade_states.pop(key, None)
+        primary = self.manager.primary_session()
+        self.cred = primary.cred if primary else None
+        self.client = primary.client if primary else None
+        self.controller = primary.controller if primary else None
+        if primary:
+            self.info_port.setText(str(primary.cred.port))
+        else:
+            self.info_port.setText("—")
+            if self._screen_off:
+                self._set_screen_off_state(False)
+        self._update_status_pill()
+        if self._tray:
+            self._tray.set_connected(bool(self.manager.connected_sessions()))
+        self._refresh_device_rows()
+        self._refresh_summary()
+        self.set_status.setText(msg)
+        self.log("info", msg)
+        if hasattr(self, "quick_panel"):
+            self.quick_panel.refresh_icons()
+            self.quick_panel._sync_controls()
 
     # ── 页面构建 ──────────────────────────────────────────────────────
     def _build_pages(self) -> None:
@@ -2114,12 +2281,25 @@ class MainWindow(QWidget):
         btn_row2.addWidget(self.btn_unpair)
         c.add_layout(btn_row2)
 
+        btn_row3 = QHBoxLayout()
+        btn_row3.setSpacing(8)
+        self.btn_uninstall_agent = QPushButton("卸载显示器端 Agent")
+        self.btn_uninstall_agent.setObjectName("DangerGhost")
+        self.btn_uninstall_agent.setToolTip(
+            "通过无线 ADB 卸载显示器上的 Agent 并清理本机配对凭据（完成后会恢复关闭 ADB）")
+        self.btn_uninstall_agent.setEnabled(False)
+        btn_row3.addWidget(self.btn_uninstall_agent)
+        btn_row3.addStretch(1)
+        c.add_layout(btn_row3)
+
         c.add(Divider())
         c.add(SectionLabel("设备信息"))
         for label, key, default in (
             ("设备型号", "device_model", "Redmi G Pro 27U 2026"),
             ("Agent TCP 端口", "port", "39876"),
             ("协议版本", "protocol", "v3 · JSON Lines"),
+            ("显示器端 Agent", "agent_version", "—"),
+            ("Agent 升级状态", "agent_upgrade", "—"),
         ):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
@@ -2180,6 +2360,7 @@ class MainWindow(QWidget):
 
         export_btn = QPushButton("导出日志…")
         export_btn.setObjectName("Chip")
+        export_btn.setToolTip("导出单文件脱敏诊断报告（环境 / 最近告警 / 运行日志），可直接发给他人排障")
         self._attach_icon(export_btn, "export", "text", 14)
         c3 = Card("运行日志", extra=export_btn)
         self.btn_export_log = export_btn
@@ -2434,6 +2615,7 @@ class MainWindow(QWidget):
         self.btn_pair.clicked.connect(self.pair_device)
         self.btn_reconnect.clicked.connect(lambda: self.connect_device(silent=False))
         self.btn_unpair.clicked.connect(self.unpair_device)
+        self.btn_uninstall_agent.clicked.connect(lambda: self._uninstall_agent())
         self.set_theme.currentChanged.connect(self._on_theme_changed)
         self.set_close_behavior.currentChanged.connect(self._on_close_behavior)
         self.set_autostart.toggled.connect(self._set_autostart)
@@ -2636,14 +2818,28 @@ class MainWindow(QWidget):
             self.log("error", f"设置开机自启失败：{exc}")
 
     def _export_log(self) -> None:
+        """导出单文件脱敏诊断日志报告（环境快照 + 最近告警 + 运行日志）。"""
         from PyQt6.QtWidgets import QFileDialog
+        from core import diagnostics as DIAG
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出运行日志", f"GProCopilot-日志-{time.strftime('%Y%m%d-%H%M%S')}.txt",
+            self, "导出诊断日志报告",
+            f"GProCopilot-日志报告-{time.strftime('%Y%m%d-%H%M%S')}.txt",
             "文本文件 (*.txt)")
-        if path:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.log_view.toPlainText())
-            self.log("info", f"日志已导出：{path}")
+        if not path:
+            return
+        try:
+            snapshot = DIAG.collect_snapshot(
+                self.manager, upgrade_states=self._agent_upgrade_states,
+                logger=LOGGER)
+            runtime = LOGGER.read_merged_log()
+            DIAG.LogExportBuilder.write_report(snapshot, runtime, path)
+        except Exception as exc:
+            self.log("error", f"导出诊断日志报告失败：{exc}")
+            self.set_status.setText(f"导出诊断日志报告失败：{exc}")
+            QMessageBox.warning(self, "导出失败", f"导出诊断日志报告失败：\n{exc}")
+            return
+        self.log("info", f"诊断日志报告已导出：{path}")
+        self.set_status.setText(f"诊断日志报告已导出：{path}")
 
     def log(self, level: str, msg: str) -> None:
         line = LOGGER.log(level, msg)
@@ -2693,6 +2889,7 @@ class MainWindow(QWidget):
         primary = self.manager.primary_session()
         if primary and key.lower() != primary.key.lower():
             return
+        self._refresh_agent_info()
         # 首次连接 / 重连后（含程序重启后的首次快照）从硬件回读面板状态，
         # 并刷新仅关画面区域的连接状态（静默连接不会发状态消息）
         self._sync_screen_off_from_hardware()
@@ -2722,7 +2919,7 @@ class MainWindow(QWidget):
 
             # 概览
             self.ov_backlight.set_value(snap.backlight)
-            self.ov_volume.set_value(snap.volume)
+            self.ov_volume.set_value(snap.effective_volume)
             self.ov_mute.set_value(snap.muted)
             self.ov_contrast.set_value(snap.contrast)
             self.ov_sharpness.set_value(snap.sharpness)
@@ -2762,7 +2959,7 @@ class MainWindow(QWidget):
             self.disp_usbc_power.set_value(snap.usb_power_supply)
 
             # 声音
-            self.aud_volume.set_value(snap.volume)
+            self.aud_volume.set_value(snap.effective_volume)
             self.aud_mute.set_value(snap.muted)
             self.aud_output.set_value(snap.audio_output_device)
             self.aud_mode.set_value(snap.sound_mode)
@@ -3105,6 +3302,14 @@ class MainWindow(QWidget):
         self._refresh_profile_list()
         self.log("info", f"已{'编辑' if rule else '新增'}定时任务："
                           f"{new_rule.start}–{new_rule.end} →「{new_rule.profile_name}」")
+
+    def _on_profile_applied(self, name: str) -> None:
+        """后台自动化（定时任务 / 启动恢复 / 重连补套）套用预设后同步「当前预设」。"""
+        name = (name or "").strip()
+        if not name:
+            return
+        self._active_preset_name = name
+        self._refresh_summary()
 
     def _apply_profile_now(self, profile) -> None:
         reason = AUTO.profile_domain_mismatch(profile, self._signal_is_hdr_optional())
@@ -3709,6 +3914,7 @@ class MainWindow(QWidget):
     def _refresh_device_rows(self) -> None:
         if not hasattr(self, "device_list"):
             return
+        self._refresh_agent_info()
         self._clear_layout(self.device_list)
         sessions = self.manager.all_sessions()
         primary = self._primary_device_session()
@@ -3797,6 +4003,14 @@ class MainWindow(QWidget):
                 self.log("info", f"已移除显示器配对：{s.label}")
             rm_btn.clicked.connect(remove)
             row.addWidget(rm_btn)
+            un_btn = QPushButton("卸载 Agent")
+            un_btn.setObjectName("DangerLink")
+            un_btn.setToolTip("通过无线 ADB 卸载该显示器上的 Agent 并清理本机配对凭据")
+            un_btn.setEnabled(not self._uninstall_busy)
+            def uninstall(_=False, k=sess.key):
+                self._uninstall_agent(k)
+            un_btn.clicked.connect(uninstall)
+            row.addWidget(un_btn)
             self.device_list.addWidget(card)
 
     # ── 托盘 / HUD ────────────────────────────────────────────────────
@@ -3807,6 +4021,62 @@ class MainWindow(QWidget):
 
     def attach_hud(self, hud) -> None:
         self._hud = hud
+
+    def _is_editing_text(self) -> bool:
+        """当前焦点是否在文本 / 数值输入控件上（此时 Esc 交给输入控件处理）。"""
+        fw = QApplication.focusWidget()
+        if fw is None:
+            return False
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox, QPlainTextEdit, QTextEdit)):
+            return True
+        return isinstance(fw, QComboBox) and fw.isEditable()
+
+    def _handle_escape_shortcut(self, event) -> bool:
+        """主窗口无修饰键 Esc 关闭：有模态弹窗 / 弹出菜单 / 文本编辑时不触发。"""
+        if not escape_should_close(
+                key=event.key(), modifiers=event.modifiers(),
+                has_modal=QApplication.activeModalWidget() is not None,
+                has_popup=QApplication.activePopupWidget() is not None,
+                is_editing_text=self._is_editing_text(),
+                is_recording_shortcut=False,
+                is_auto_repeat=event.isAutoRepeat()):
+            return False
+        event.accept()
+        self.close()
+        return True
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._handle_escape_shortcut(event):
+            return
+        super().keyPressEvent(event)
+
+    def _handle_power_broadcast(self, wparam: int) -> None:
+        """处理 Windows 休眠 / 唤醒广播：唤醒后立即探活并重建僵死连接。"""
+        action = power_broadcast_action(int(wparam))
+        if action == "suspend":
+            try:
+                self.manager.note_system_sleep()
+            except Exception:
+                pass
+        elif action == "resume":
+            QTimer.singleShot(0, self._on_system_wake)
+
+    def _on_system_wake(self) -> None:
+        try:
+            self.manager.handle_system_wake()
+        except Exception as exc:
+            self.log("warn", f"系统唤醒后探活处理异常：{exc}")
+
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        try:
+            if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_POWERBROADCAST:
+                    self._handle_power_broadcast(int(msg.wParam))
+        except Exception:
+            pass
+        return super().nativeEvent(event_type, message)
 
     def closeEvent(self, event) -> None:
         if self._tray and load_settings().get("minimize_to_tray", True):
