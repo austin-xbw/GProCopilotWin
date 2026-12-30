@@ -562,14 +562,22 @@ class AdbRunner:
         return self.run(["-s", serial, "shell", cmd], timeout)[1]
 
     def connect(self, host: str, port: int = 5555) -> tuple[bool, str]:
+        """连接无线 ADB。服务端残留 offline 记录时先断开重连，仍失败则重启 adb server，
+        避免「already connected」但传输已失效、后续 get-state 一直失败。"""
         target = f"{host}:{port}"
-        for _ in range(3):
+        out = ""
+        for attempt in range(3):
             code, out = self.run(["connect", target], timeout=8.0)
             low = out.lower()
             if "connected to" in low or "already connected" in low:
                 _, state = self.run(["-s", target, "get-state"], timeout=5.0)
                 if state.strip() == "device":
                     return True, state
+                # 传输无效：清掉残留记录后重试
+                self.run(["disconnect", target], timeout=4.0)
+            if attempt >= 1:
+                # 前两次仍失败：重启 adb server 清掉僵死传输，再试最后一次
+                self.run(["kill-server"], timeout=5.0)
             time.sleep(0.4)
         return False, out
 
