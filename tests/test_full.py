@@ -3765,6 +3765,120 @@ def main():
         if _c25 is not None:
             _c25.close()
 
+    # 26. 前台为管理员权限应用（游戏）时 Raw Input 受 UIPI 限制 → 系统输入时间兜底
+    import ui.window as _W26
+    from ui import raw_input as _RI26
+    _own_il26 = _RI26._token_integrity_rid(os.getpid())
+    check(isinstance(_own_il26, int) and _own_il26 >= 0x1000,
+          "可读取当前进程令牌完整性级别")
+    _fg_probe26 = _RI26.foreground_blocks_raw_input()
+    check(isinstance(_fg_probe26, tuple) and len(_fg_probe26) == 2
+          and isinstance(_fg_probe26[0], bool) and isinstance(_fg_probe26[1], str),
+          "前台受限检测返回 (是否受限, 说明)")
+    _tick26 = [5000]
+    _blocked26 = [True]
+    _fb_calls26: list[int] = []
+    _logs26: list[str] = []
+    _so_calls26: list[tuple[str, bool]] = []
+    _o_fg26 = _W26.foreground_blocks_raw_input
+    _o_tick26 = SCOFF.last_input_tick
+    _o_find26 = SCOFF.find_mtk_tool_jar
+    _o_set26 = SCOFF.set_screen_off
+    _o_log26 = win.log
+    _o_avail26 = win._input_watcher.available
+    _o_minutes26 = win._screen_off_auto_minutes
+    _o_lastin26 = win._last_local_input_at
+    _o_wake26 = win._screen_off_auto_wake
+    _o_await26 = win._auto_off_await_connect
+
+    def _fake_fg26():
+        _fb_calls26.append(1)
+        return (_blocked26[0], "pid=51724 siyou_client.exe" if _blocked26[0] else "")
+
+    def _fake_set26(host, off, *, runner=None, jar=None):
+        _so_calls26.append((host, bool(off)))
+        return True, ("面板已关闭（仅关画面）" if off else "面板已点亮")
+
+    def _wait26(cond, timeout=3.0):
+        _d = time.monotonic() + timeout
+        while time.monotonic() < _d and not cond():
+            pump(app, 0.05)
+
+    try:
+        _W26.foreground_blocks_raw_input = _fake_fg26
+        SCOFF.last_input_tick = lambda: _tick26[0]
+        SCOFF.find_mtk_tool_jar = lambda: "MtkDirectTool.jar"
+        SCOFF.set_screen_off = _fake_set26
+        win.log = lambda lv, m: (_logs26.append(m), _o_log26(lv, m))[1]
+        win._input_watcher.available = True
+        win._set_screen_off_auto_wake(True)
+        win._set_screen_off_state(False)
+        win._screen_off_auto_minutes = 10
+        win._auto_off_await_connect = False
+        # 首次检测：只记录当前系统输入 tick 作为基线，不冒充新输入
+        win._last_local_input_at = time.monotonic() - 300
+        win._check_auto_screen_off()
+        check(win._fallback_input_tick == 5000 and _fb_calls26
+              and time.monotonic() - win._last_local_input_at >= 290,
+              "管理员权限前台：首次检测只记录系统输入基线，不误判为新输入")
+        # 模拟全屏游戏中（游戏以管理员权限运行）：系统输入 tick 持续前进 → 重置计时
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        _tick26[0] = 6500
+        win._check_auto_screen_off()
+        pump(app, 0.05)
+        check(time.monotonic() - win._last_local_input_at < 2.0
+              and not win._screen_off and not _so_calls26,
+              "全屏游戏（管理员权限前台）操作键鼠时重置自动熄屏计时，不会误熄屏")
+        check(any("Raw Input 受系统限制" in m and "siyou_client.exe" in m for m in _logs26),
+              "管理员权限前台触发兜底时记录一次原因日志")
+        # 继续操作：不重复刷日志，仍重置计时
+        _tick26[0] = 7000
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        win._check_auto_screen_off()
+        check(sum(1 for m in _logs26 if "Raw Input 受系统限制" in m) == 1
+              and time.monotonic() - win._last_local_input_at < 2.0,
+              "管理员权限前台兜底日志只记录一次且持续重置计时")
+        # 若已经处于仅关画面：管理员权限前台下的键鼠输入也能自动点亮
+        win._set_screen_off_state(True)
+        win._screen_off_activated_at = time.monotonic() - 5.0
+        _tick26[0] = 8000
+        win._check_auto_screen_off()
+        _wait26(lambda: not win._screen_off and not win._screen_off_busy)
+        check(not win._screen_off and _so_calls26
+              and _so_calls26[-1][1] is False
+              and any("自动点亮" in m for m in _logs26),
+              "仅关画面期间管理员权限前台有键鼠输入时自动点亮")
+        # 离开管理员权限前台：恢复 Raw Input 判定，兜底状态清零
+        _blocked26[0] = False
+        win._last_local_input_at = time.monotonic() - 300
+        _tick26[0] = 9000
+        win._check_auto_screen_off()
+        check(win._fallback_input_tick is None
+              and not win._elevated_fallback_logged
+              and time.monotonic() - win._last_local_input_at >= 290,
+              "回到普通前台应用后恢复 Raw Input 判定，不再用系统 tick 重置计时")
+        # 再次进入管理员权限前台：重新建立基线，不把旧 tick 当输入
+        _blocked26[0] = True
+        _tick26[0] = 10000
+        win._check_auto_screen_off()
+        check(win._fallback_input_tick == 10000
+              and time.monotonic() - win._last_local_input_at >= 290,
+              "重新进入管理员权限前台时重建输入基线")
+    finally:
+        _W26.foreground_blocks_raw_input = _o_fg26
+        SCOFF.last_input_tick = _o_tick26
+        SCOFF.find_mtk_tool_jar = _o_find26
+        SCOFF.set_screen_off = _o_set26
+        win.log = _o_log26
+        win._input_watcher.available = _o_avail26
+        win._set_screen_off_state(False)
+        win._set_screen_off_auto_wake(_o_wake26)
+        win._screen_off_auto_minutes = _o_minutes26
+        win._last_local_input_at = _o_lastin26
+        win._auto_off_await_connect = _o_await26
+        win._fallback_input_tick = None
+        win._elevated_fallback_logged = False
+
     # 还原默认设置并清理
     s_obj = load_settings()
     s_obj["theme"] = "system"

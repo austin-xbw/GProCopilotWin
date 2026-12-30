@@ -57,7 +57,7 @@ from core.snapshot import AUDIO_FIELDS, LIGHT_FIELDS, Snapshot
 from .dialogs import AppleDialog, ConfirmDialog, styled_combo
 from .icons import IconLabel, make_icon, source_icon_name
 from .quick_panel import QuickPanel
-from .raw_input import LocalInputWatcher
+from .raw_input import LocalInputWatcher, foreground_blocks_raw_input
 from .theme import apply_window_backdrop, build_qss, is_system_dark, paint_app_background, palette
 from .widgets import (
     Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlSpin, ControlToggle, DisplayIcon,
@@ -458,6 +458,7 @@ class MainWindow(QWidget):
             self._screen_off_auto_minutes = 10
         self._last_local_input_at = time.monotonic()
         self._fallback_input_tick: Optional[int] = None
+        self._elevated_fallback_logged = False
         self._auto_off_await_connect = True
 
         # 跨线程 UI 桥与串行命令队列（防抖 + 顺序执行）
@@ -965,13 +966,49 @@ class MainWindow(QWidget):
             self.log("info", f"面板状态回读：{'仅关画面（已息屏）' if off else '亮屏'}")
             self._update_screen_off_ui()
 
+    def _check_elevated_foreground_input(self, now: float) -> bool:
+        """前台为更高权限应用（管理员运行的游戏等）时，UIPI 会拦截 Raw Input，
+        改用系统最近输入时间兜底，避免把正在玩游戏的本地键鼠误判为无输入。"""
+        watcher = getattr(self, "_input_watcher", None)
+        if watcher is None or not watcher.available:
+            return False
+        try:
+            blocked, detail = foreground_blocks_raw_input()
+        except Exception:
+            blocked, detail = False, ""
+        if not blocked:
+            self._fallback_input_tick = None
+            self._elevated_fallback_logged = False
+            return False
+        tick = SCREEN_OFF.last_input_tick()
+        if tick is None:
+            return False
+        if self._fallback_input_tick is None:
+            self._fallback_input_tick = tick
+            return False
+        if tick == self._fallback_input_tick:
+            return False
+        self._fallback_input_tick = tick
+        if not self._elevated_fallback_logged:
+            self._elevated_fallback_logged = True
+            self.log(
+                "info",
+                f"前台应用以更高权限运行（{detail or '管理员权限'}），Raw Input 受系统限制，"
+                "临时改用系统键鼠输入时间判定本地输入")
+        self._on_screen_off_input_event(True, detail or "管理员权限应用")
+        self._last_local_input_at = now
+        return True
+
     def _check_auto_screen_off(self) -> None:
         """定时检查：连续 N 分钟无本地物理键鼠输入且显示器在线时自动仅关画面。"""
         minutes = self._screen_off_auto_minutes
         if minutes <= 0 or self._screen_off or self._screen_off_busy:
+            # 即使关闭自动熄屏或已处于假熄屏，也要检查管理员权限前台应用的输入兜底
+            self._check_elevated_foreground_input(time.monotonic())
             return
         host = self._primary_connected_host()
         now = time.monotonic()
+        self._check_elevated_foreground_input(now)
         if host is None:
             self._auto_off_await_connect = True
             return

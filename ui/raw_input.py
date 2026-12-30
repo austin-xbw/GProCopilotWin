@@ -78,6 +78,128 @@ def classify_device_name(name: str) -> bool:
     return not any(hint in up for hint in VIRTUAL_DEVICE_HINTS)
 
 
+def _kernel32():
+    k = ctypes.windll.kernel32
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    k.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    return k
+
+
+def _token_integrity_rid(pid: int) -> Optional[int]:
+    """返回进程令牌的完整性级别 RID（0x2000 中 / 0x3000 高 / 0x4000 系统）。"""
+    if os.name != "nt" or pid <= 0:
+        return None
+    try:
+        k = _kernel32()
+        adv = ctypes.windll.advapi32
+        adv.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+        ]
+        adv.OpenProcessToken.restype = wintypes.BOOL
+        adv.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        adv.GetTokenInformation.restype = wintypes.BOOL
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            tok = wintypes.HANDLE()
+            if not adv.OpenProcessToken(h, 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+                return None
+            try:
+                size = wintypes.DWORD(0)
+                # TokenIntegrityLevel = 25
+                adv.GetTokenInformation(tok, 25, None, 0, ctypes.byref(size))
+                if size.value <= 0:
+                    return None
+                buf = ctypes.create_string_buffer(size.value)
+                if not adv.GetTokenInformation(tok, 25, buf, size, ctypes.byref(size)):
+                    return None
+                # SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+                sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+                if not sid_ptr:
+                    return None
+                # SID 头 8 字节（Revision / SubAuthorityCount / 6 字节 Authority），
+                # 最后一个 SubAuthority 即完整性级别 RID。
+                header = ctypes.string_at(sid_ptr, 8)
+                count = header[1]
+                if count < 1:
+                    return 0
+                tail = ctypes.string_at(sid_ptr + 8 + 4 * (count - 1), 4)
+                return int(wintypes.DWORD.from_buffer_copy(tail).value)
+            finally:
+                k.CloseHandle(tok)
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def _process_image_name(pid: int) -> str:
+    if os.name != "nt" or pid <= 0:
+        return ""
+    try:
+        k = _kernel32()
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return ""
+        try:
+            size = wintypes.DWORD(260)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+def foreground_blocks_raw_input() -> tuple[bool, str]:
+    """前台窗口属于更高完整性级别（管理员 / 受保护）进程时，Windows 的 UIPI 会
+    阻止 Raw Input（``WM_INPUT``）送达本进程；此时需回退到系统输入时间判定。
+
+    返回 ``(是否受限, 说明)``。前台为本进程或无前台窗口时不受限。
+    """
+    if os.name != "nt":
+        return False, ""
+    try:
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+        ]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        hwnd = u.GetForegroundWindow()
+        if not hwnd:
+            return False, ""
+        pid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        fg_pid = int(pid.value)
+        if fg_pid <= 0 or fg_pid == os.getpid():
+            return False, ""
+        own = _token_integrity_rid(os.getpid())
+        fg = _token_integrity_rid(fg_pid)
+        if fg is None:
+            # 读不到前台令牌：通常是管理员 / 反作弊等受保护进程，按受限处理
+            name = _process_image_name(fg_pid)
+            return True, f"pid={fg_pid} {name}".strip()
+        if own is not None and fg > own:
+            name = _process_image_name(fg_pid)
+            return True, f"pid={fg_pid} {name}".strip()
+        return False, ""
+    except Exception:
+        return False, ""
+
+
 def _user32():
     u = ctypes.windll.user32
     u.GetRawInputData.argtypes = [
