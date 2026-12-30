@@ -35,6 +35,10 @@ class MonitorController:
         self._capabilities: dict[str, Any] = {}
         self._last_notify_sig: Optional[tuple] = None
         self._volume_epoch = 0          # 音量/静音写入代次：防止慢回读覆盖较新写入
+        # 远程桌面会话配置冻结：冻结期间所有配置写入（预设 / 定时任务 / 手动调整）
+        # 一律忽略，只保留回读；退出远程后由上层解冻并恢复原定时预设逻辑
+        self._writes_frozen = False
+        self._freeze_logged = False
 
         self.client.set_handlers(
             event_handler=self._on_state_event,
@@ -43,6 +47,31 @@ class MonitorController:
         )
 
     # ── 回调 ──────────────────────────────────────────────────────────
+    def set_writes_frozen(self, frozen: bool) -> None:
+        """远程桌面会话期间冻结 / 解冻全部配置写入。"""
+        frozen = bool(frozen)
+        if frozen and not self._writes_frozen:
+            self._freeze_logged = False
+        self._writes_frozen = frozen
+
+    @property
+    def writes_frozen(self) -> bool:
+        return self._writes_frozen
+
+    def _writes_blocked(self, action: str) -> bool:
+        """配置写入被远程会话冻结时返回 True，并记录一次日志。"""
+        if not self._writes_frozen:
+            return False
+        if not self._freeze_logged:
+            self._freeze_logged = True
+            self._log(
+                "info",
+                f"远程桌面会话中已冻结全部配置写入，忽略「{action}」"
+                "（退出远程后恢复原设定逻辑）")
+        else:
+            self._log("debug", f"远程会话配置冻结中，忽略写入：{action}")
+        return True
+
     def _log(self, level: str, msg: str) -> None:
         if self.on_log:
             try:
@@ -104,6 +133,8 @@ class MonitorController:
         return {str(k): str(v) for k, v in vals.items()}
 
     def set_setting(self, key: str, value: Any, ns: str = "global") -> None:
+        if self._writes_blocked(f"setting.set {key}"):
+            return
         self._req("setting.set", {"ns": ns, "key": key, "value": str(value)})
 
     def jni_batch_get(self, keys: list[str]) -> dict[str, str]:
@@ -112,6 +143,8 @@ class MonitorController:
         return {str(k): str(v) for k, v in vals.items()}
 
     def jni_set(self, key: str, value: int, upd: int = 3) -> None:
+        if self._writes_blocked(f"jni.set {key}"):
+            return
         self._req("jni.set", {"key": key, "value": int(value), "upd": upd})
 
     def refresh_pq(self) -> None:
@@ -257,6 +290,8 @@ class MonitorController:
 
     # ── 快捷控制 ──────────────────────────────────────────────────────
     def set_backlight(self, value: int, ramp: bool = False) -> dict[str, Any]:
+        if self._writes_blocked("背光调节"):
+            return {}
         value = max(1, min(100, int(value)))
         cmd = "backlight.ramp" if ramp else "backlight.set"
         params = {"value": value} if not ramp else {"value": value, "durationMs": 220}
@@ -299,6 +334,8 @@ class MonitorController:
 
     def set_volume(self, value: int, unmute: Optional[bool] = None) -> dict[str, Any]:
         """设置音量。静音状态下调音量自动携带 unmute=true（拖动音量即取消静音）。"""
+        if self._writes_blocked("音量调节"):
+            return {}
         value = max(0, min(100, int(value)))
         with self._lock:
             was_muted = self.snapshot.muted is True
@@ -315,6 +352,8 @@ class MonitorController:
         return self._apply_state_body(body, explicit_zero=(value == 0))
 
     def set_muted(self, muted: bool) -> dict[str, Any]:
+        if self._writes_blocked("静音切换"):
+            return {}
         body = dict(self._req("volume.mute", {"muted": bool(muted)}))
         if not isinstance(body.get("muted"), bool):
             body["muted"] = bool(muted)
@@ -369,6 +408,8 @@ class MonitorController:
 
     def switch_source(self, source: int) -> None:
         """真实切换信号源：先走 Agent 快路径，回读未生效则自动降级 ADB，最后以回读为准。"""
+        if self._writes_blocked("切换信号源"):
+            return
         if source not in (C.INPUT_HDMI1, C.INPUT_HDMI2, C.INPUT_DP, C.INPUT_USBC):
             raise ControllerError("不支持的信号源")
         label = C.label(C.INPUT_SOURCES, source)
@@ -401,6 +442,8 @@ class MonitorController:
 
     # ── 画质 ──────────────────────────────────────────────────────────
     def set_picture_mode(self, mode: int) -> None:
+        if self._writes_blocked("切换画面模式"):
+            return
         mtk = C.PICTURE_MODE_TO_MTK.get(mode)
         if mtk is None:
             raise ControllerError("不支持的画面模式")
@@ -421,6 +464,8 @@ class MonitorController:
         threading.Timer(0.8, self.refresh_async, args=("picture",)).start()
 
     def set_game_preset(self, preset: int) -> None:
+        if self._writes_blocked("游戏预设"):
+            return
         raw = C.game_preset_mtk(preset, self.snapshot.is_hdr)
         self.jni_set("g_video__preset_picture_mode", raw)
         try:
@@ -435,6 +480,8 @@ class MonitorController:
     def set_picture_jni_field(self, field: str, value: int,
                               settings_keys: Optional[list[str]] = None,
                               mtk_value: Optional[int] = None) -> None:
+        if self._writes_blocked(f"画质字段 {field}"):
+            return
         key = C.JNI_KEY_FOR_FIELD.get(field)
         # Settings 镜像与 JNI 使用同一固件值域（如色温 冷0→1、伽马偏移 1..9），
         # 快照回读会按 MTK→UI 映射，写 UI 值会导致回读错档。
@@ -453,6 +500,8 @@ class MonitorController:
 
     def set_picture_setting_field(self, field: str, value: int,
                                   settings_keys: list[str]) -> None:
+        if self._writes_blocked(f"画质字段 {field}"):
+            return
         for skey in settings_keys:
             self.set_setting(skey, value)
         self.refresh_pq()
@@ -475,6 +524,8 @@ class MonitorController:
             self.set_picture_setting_field(field, int(value), settings_keys or [])
 
     def set_color_temp(self, ui_value: int) -> None:
+        if self._writes_blocked("色温调节"):
+            return
         ui_value = int(ui_value)
         mtk = C.COLOR_TEMP_TO_MTK.get(ui_value)
         if mtk is None:
@@ -490,6 +541,8 @@ class MonitorController:
     def set_hdr_tone_mapping(self, ui_value: int) -> None:
         """与 Mac 版一致：HDR 色调映射只写 Settings，不写 JNI
         （Agent JNI 写白名单不包含 g_video__vid_hdr_tone_mapping_mode）。"""
+        if self._writes_blocked("HDR 色调映射"):
+            return
         mtk = C.HDR_TONE_TO_MTK.get(ui_value, ui_value)
         for k, v in (("settings_display_hdr_color_tone", ui_value),
                      ("picture_hdr_tone_mapping", mtk)):
@@ -503,6 +556,8 @@ class MonitorController:
         self._notify()
 
     def set_color_gains(self, red: int, green: int, blue: int) -> None:
+        if self._writes_blocked("RGB 增益调节"):
+            return
         r, g, b = (max(524, min(1524, v)) for v in (red, green, blue))
         self._req("jni.colorGains", {"red": r, "green": g, "blue": b})
         for k, v in (("picture_red_gain", r), ("picture_green_gain", g),
@@ -518,6 +573,8 @@ class MonitorController:
         self._notify()
 
     def set_gamma_offset(self, ui_value: int) -> None:
+        if self._writes_blocked("伽马偏移调节"):
+            return
         mtk = C.GAMMA_OFFSET_TO_MTK.get(ui_value, 2)
         self.set_picture_jni_field(
             "gamma_offset", ui_value,
@@ -527,6 +584,8 @@ class MonitorController:
 
     # ── 音频 ──────────────────────────────────────────────────────────
     def sound_effect_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._writes_blocked("音效设置"):
+            return {}
         body = self._req("soundEffectSet", params, timeout=8.0)
         self._apply_sound_state(body)
         return body
@@ -555,6 +614,8 @@ class MonitorController:
     }
 
     def set_game_feature(self, field: str, value: int) -> None:
+        if self._writes_blocked(f"游戏辅助 {field}"):
+            return
         key = self.GAME_SETTINGS_MAP[field]
         self.set_setting(key, value)
         self.refresh_pq()
@@ -568,6 +629,8 @@ class MonitorController:
                 pass
 
     def set_vrr(self, mode320: bool, freesync: bool) -> None:
+        if self._writes_blocked("切换 320Hz / FreeSync"):
+            return
         source = self.snapshot.input_source
         target = C.vrr_target(mode320, freesync, source)
         if target is None:
@@ -589,6 +652,8 @@ class MonitorController:
 
     def reset_factory(self) -> None:
         """调用显示器自身的「按当前画面模式恢复出厂默认」OSD 功能。"""
+        if self._writes_blocked("恢复出厂默认"):
+            return
         self.jni_set("g_fusion_picture__pic_reset_def_bypicmode", 0, upd=3)
         self._log("info", "已触发显示器恢复出厂默认设置（当前画面模式）")
         self.refresh_async("picture")
@@ -757,7 +822,10 @@ class MonitorController:
 
         写入前按当前信号域归一画面模式；亮度跟随开启时精密控光由标准设置
         接管、不参与写入；写入后回读逐项核对并返回未对齐项。
+        远程桌面会话配置冻结期间不写入任何参数，直接返回空列表。
         """
+        if self._writes_blocked(f"套用配置「{name}」"):
+            return []
         v = self.normalize_domain_values(values, self.snapshot.signal_is_hdr)
         if not v:
             return []
@@ -771,6 +839,8 @@ class MonitorController:
 
     def apply_recommended(self, config: dict[str, Any]) -> None:
         """套用推荐配置（AI 场景推荐 / 推荐方案），走统一写入与回读校验通道。"""
+        if self._writes_blocked("套用推荐配置"):
+            return
         values = dict(config.get("values") or {})
         apply_audio = any(values.get(k) is not None for k in AUDIO_FIELDS)
         apply_light = any(values.get(k) is not None for k in LIGHT_FIELDS)
@@ -787,6 +857,8 @@ class MonitorController:
 
     def set_light(self, mode: Optional[int] = None, illumination: Optional[int] = None,
                   color_temp: Optional[int] = None, color_value: Optional[int] = None) -> None:
+        if self._writes_blocked("氛围灯设置"):
+            return
         # HIDL 每次写入的是整套 mode/color，未变更的字段必须用当前已确认值补齐，
         # 否则切换模式会把亮度/色温/颜色重置为 Agent 默认值。
         with self._lock:
@@ -832,6 +904,8 @@ class MonitorController:
     # ── USB-C ─────────────────────────────────────────────────────────
     def set_usbc(self, usb_c_type: Optional[int] = None,
                  usb_power_supply: Optional[int] = None) -> None:
+        if self._writes_blocked("USB-C 设置"):
+            return
         params: dict[str, Any] = {}
         if usb_c_type is not None:
             params["usbCType"] = int(usb_c_type)

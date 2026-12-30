@@ -71,6 +71,7 @@ def is_remote_session() -> bool:
 
 
 _WTS_CONNECT_STATE = 8      # WTS_INFO_CLASS.WTSConnectState
+_WTS_ACTIVE = 0             # WTS_CONNECTSTATE_CLASS.WTSActive
 _WTS_DISCONNECTED = 4       # WTS_CONNECTSTATE_CLASS.WTSDisconnected
 
 
@@ -111,6 +112,21 @@ def session_connect_state() -> Optional[int]:
             wts.WTSFreeMemory(buf)
     except Exception:
         return None
+
+
+def remote_session_active() -> bool:
+    """当前是否处于「活动中的远程桌面会话」（RDP 已连接并正在操作）。
+
+    远程会话期间程序应冻结全部配置写入（含预设 / 定时任务 / 手动调整）并关闭
+    画面；会话断开（用户退出远程）后返回 False，由调用方点亮画面并恢复逻辑。
+    非远程会话返回 False；会话状态查询失败但系统报告为远程会话时按活动中处理。
+    """
+    if not is_remote_session():
+        return False
+    state = session_connect_state()
+    if state is None:
+        return True
+    return state != _WTS_DISCONNECTED
 
 
 def remote_session_disconnected() -> bool:

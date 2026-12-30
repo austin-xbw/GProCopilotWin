@@ -58,7 +58,7 @@ from .dialogs import AppleDialog, ConfirmDialog, styled_combo
 from .icons import IconLabel, make_icon, source_icon_name
 from .quick_panel import QuickPanel
 from .raw_input import (LocalInputWatcher, foreground_blocks_raw_input,
-                        is_remote_session, remote_session_disconnected)
+                        is_remote_session, remote_session_active)
 from .theme import apply_window_backdrop, build_qss, is_system_dark, paint_app_background, palette
 from .widgets import (
     Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlSpin, ControlToggle, DisplayIcon,
@@ -461,9 +461,13 @@ class MainWindow(QWidget):
         self._fallback_input_tick: Optional[int] = None
         self._elevated_fallback_logged = False
         self._auto_off_await_connect = True
-        # 远程桌面会话：收不到本地物理键鼠，暂停自动熄屏并在退出远程后自动点亮
-        self._remote_session_logged = False
-        self._remote_disconnect_wake_logged = False
+        # 远程桌面会话模式：活动远程会话期间冻结全部配置写入（含预设 / 定时任务 /
+        # 手动调整）并自动关闭画面；退出远程后点亮画面、解冻并恢复原定时预设逻辑
+        self._remote_mode = False
+        self._remote_mode_logged = False
+        self._remote_off_fail_at = 0.0
+        self._remote_off_auto_done = False
+        self._remote_restore_pending = False
 
         # 跨线程 UI 桥与串行命令队列（防抖 + 顺序执行）
         self.bridge = UiBridge()
@@ -491,6 +495,14 @@ class MainWindow(QWidget):
         self.automation: Optional[AUTO.AutomationEngine] = AUTO.AutomationEngine(
             self.manager, lambda lv, m: self.log(lv, m),
             lambda name: self.bridge.preset_applied.emit(name))
+        # 启动时若已处于活动远程会话：先冻结再启动自动化，避免启动预设 / 连接后补套
+        # 在远程会话中写入任何配置
+        try:
+            self._remote_mode = bool(remote_session_active())
+        except Exception:
+            self._remote_mode = False
+        if self._remote_mode:
+            self._apply_config_freeze(True)
         self.automation.start()
 
         self._build_shell()
@@ -518,6 +530,13 @@ class MainWindow(QWidget):
         self._auto_screen_off_timer.setInterval(5000)
         self._auto_screen_off_timer.timeout.connect(self._check_auto_screen_off)
         self._auto_screen_off_timer.start()
+
+        # 远程桌面会话状态监听（每秒检查）：进入远程立即冻结配置并关屏，
+        # 退出远程立即点亮并恢复原定时预设逻辑
+        self._remote_state_timer = QTimer(self)
+        self._remote_state_timer.setInterval(1000)
+        self._remote_state_timer.timeout.connect(self._check_remote_mode)
+        self._remote_state_timer.start()
 
         # 时间线当前时间指针 / 生效任务每 30s 刷新一次
         self._timeline_timer = QTimer(self)
@@ -883,7 +902,6 @@ class MainWindow(QWidget):
 
     def _set_screen_off_state(self, off: bool) -> None:
         self._screen_off = bool(off)
-        self._remote_disconnect_wake_logged = False
         if self.automation is not None:
             self.automation.set_screen_off_online(self._screen_off)
         if self._screen_off:
@@ -1004,40 +1022,96 @@ class MainWindow(QWidget):
         self._last_local_input_at = now
         return True
 
-    def _check_remote_session_disconnect_wake(self) -> None:
-        """远程桌面会话已断开且面板处于仅关画面：本会话收不到任何本地键鼠，
-        在退出远程后自动点亮画面，避免本地键鼠无法唤醒。"""
-        if not self._screen_off or self._screen_off_busy:
-            return
-        if not self._screen_off_auto_wake:
-            return
+    def _apply_config_freeze(self, frozen: bool) -> None:
+        """远程会话配置冻结开关：显示器写入通道与自动化引擎同时冻结 / 解冻。"""
         try:
-            disconnected = bool(remote_session_disconnected())
-        except Exception:
-            disconnected = False
-        if not disconnected:
-            return
-        if not self._remote_disconnect_wake_logged:
-            self._remote_disconnect_wake_logged = True
+            self.manager.set_writes_frozen(bool(frozen))
+        except Exception as exc:
+            self.log("debug", f"设置显示器写入冻结状态失败：{exc}")
+        if self.automation is not None:
+            try:
+                self.automation.set_frozen(bool(frozen))
+            except Exception as exc:
+                self.log("debug", f"设置自动化冻结状态失败：{exc}")
+
+    def _enter_remote_mode(self) -> None:
+        """活动远程桌面会话：冻结全部配置写入（含预设 / 定时任务 / 手动调整），
+        并自动关闭画面；面板已关闭或本次会话已自动关闭过则不再重复操作。"""
+        if not self._remote_mode:
+            self._remote_mode = True
+            self._remote_off_auto_done = False
+            self._remote_off_fail_at = 0.0
+            self._remote_restore_pending = False
+            self._apply_config_freeze(True)
+        if not self._remote_mode_logged:
+            self._remote_mode_logged = True
             self.log(
                 "info",
-                "远程桌面会话已断开，本会话无法接收本地键鼠输入，自动点亮画面")
-        self.toggle_screen_off(False, source="远程断开")
+                "检测到远程桌面会话：已冻结全部配置写入（含预设、定时任务与手动调整），"
+                "并自动关闭画面；退出远程后点亮画面并恢复原定时预设逻辑")
+        if self._screen_off or self._screen_off_busy or self._remote_off_auto_done:
+            return
+        if self._primary_connected_host() is None:
+            return
+        now = time.monotonic()
+        if self._remote_off_fail_at and now - self._remote_off_fail_at < 60.0:
+            return
+        self.toggle_screen_off(True, source="远程会话")
+
+    def _exit_remote_mode(self) -> None:
+        """退出远程会话：解除配置冻结，点亮画面，并恢复原定时预设逻辑。"""
+        self._remote_mode = False
+        self._remote_mode_logged = False
+        self._remote_off_auto_done = False
+        self._remote_off_fail_at = 0.0
+        self._remote_restore_pending = True
+        self.log("info", "远程桌面会话已结束：解除配置冻结，点亮画面并恢复原定时预设逻辑")
+        self._apply_config_freeze(False)
+        self._drive_remote_exit()
+
+    def _drive_remote_exit(self, allow_light: bool = True) -> None:
+        """退出远程后的收尾：面板仍关闭则先点亮，点亮完成后恢复自动化预设。
+
+        allow_light=False 用于点亮刚失败的回调：不再立即重试，直接恢复自动化逻辑。
+        """
+        if not self._remote_restore_pending or self._remote_mode:
+            return
+        if self._screen_off_busy:
+            return
+        if self._screen_off and allow_light:
+            if self.toggle_screen_off(False, source="退出远程"):
+                return
+        self._remote_restore_pending = False
+        if self.automation is None:
+            return
+        try:
+            self.automation.resume_after_freeze("退出远程")
+        except Exception as exc:
+            self.log("warn", f"退出远程后恢复自动化预设失败：{exc}")
+
+    def _check_remote_mode(self) -> bool:
+        """检测远程桌面会话状态切换，返回当前是否处于活动远程会话模式。
+
+        活动远程会话：冻结全部配置写入（含预设 / 定时任务 / 手动调整）并关闭画面；
+        退出远程（会话断开或回到本地会话）：解除冻结、点亮画面并恢复原定时预设逻辑。
+        """
+        try:
+            active = bool(remote_session_active())
+        except Exception:
+            active = False
+        if active:
+            self._enter_remote_mode()
+            return True
+        if self._remote_mode:
+            self._exit_remote_mode()
+        elif self._remote_restore_pending:
+            self._drive_remote_exit()
+        return False
 
     def _check_auto_screen_off(self) -> None:
-        """定时检查：连续 N 分钟无本地物理键鼠输入且显示器在线时自动仅关画面。"""
-        if is_remote_session():
-            # 远程桌面会话中本地物理键鼠输入送往控制台会话，本会话收不到，
-            # 自动熄屏计时不成立：暂停自动熄屏，并在退出远程后自动点亮
-            if not self._remote_session_logged:
-                self._remote_session_logged = True
-                self.log(
-                    "info",
-                    "当前为远程桌面会话，无法感知本地键鼠，已暂停「无本地键鼠自动仅关画面」；"
-                    "退出远程后会自动点亮画面")
-            self._check_remote_session_disconnect_wake()
+        """定时检查：远程会话模式切换；本地时连续 N 分钟无本地物理键鼠输入自动仅关画面。"""
+        if self._check_remote_mode():
             return
-        self._remote_session_logged = False
         minutes = self._screen_off_auto_minutes
         if minutes <= 0 or self._screen_off or self._screen_off_busy:
             # 即使关闭自动熄屏或已处于假熄屏，也要检查管理员权限前台应用的输入兜底
@@ -1068,23 +1142,29 @@ class MainWindow(QWidget):
             self.log("info", f"已 {minutes} 分钟无本地键鼠输入，自动仅关画面（在线省电）")
             self.toggle_screen_off(True, source="自动省电")
 
-    def toggle_screen_off(self, off: Optional[bool] = None, source: str = "界面") -> None:
-        """切换仅关画面（假熄屏）。off=None 时按当前状态取反。"""
+    def toggle_screen_off(self, off: Optional[bool] = None, source: str = "界面") -> bool:
+        """切换仅关画面（假熄屏）。off=None 时按当前状态取反。
+
+        返回是否已启动切换（未连接 / 缺少工具 / 忙碌 / 状态未变化时返回 False）。
+        """
         if self._screen_off_busy:
-            return
+            return False
         target = (not self._screen_off) if off is None else bool(off)
         if target == self._screen_off:
-            return
+            return False
         host = self._primary_connected_host()
         if host is None:
             self.log("warn", "未连接显示器，无法切换仅关画面")
             self._update_screen_off_ui()
-            return
+            return False
         jar = SCREEN_OFF.find_mtk_tool_jar()
         if jar is None:
             self.log("warn", "缺少 MtkDirectTool.jar，无法使用仅关画面（假熄屏）")
             self._update_screen_off_ui()
-            return
+            return False
+        if not target and self._remote_mode and source != "退出远程":
+            # 远程会话中用户手动点亮：本次远程会话不再自动关回，避免与用户操作打架
+            self._remote_off_auto_done = True
         self._screen_off_busy = True
         self._update_screen_off_ui()
         self.log("info", f"正在{'关闭画面（假熄屏）' if target else '点亮画面'}…（{source}）")
@@ -1099,6 +1179,7 @@ class MainWindow(QWidget):
             lambda msg, t=target: self._on_screen_off_done(t, (False, msg)))
         self._screen_off_worker = worker
         worker.start()
+        return True
 
     def _on_screen_off_done(self, target: bool, result) -> None:
         self._screen_off_busy = False
@@ -1109,15 +1190,20 @@ class MainWindow(QWidget):
         if ok:
             self._set_screen_off_state(target)
             if target:
+                if self._remote_mode:
+                    self._remote_off_auto_done = True
                 self.log("info", f"已仅关闭画面（假熄屏）：{detail}；移动本地键鼠自动点亮（远程操作不会点亮）")
             else:
                 self.log("info", f"画面已点亮：{detail}")
                 self.refresh_now()
         else:
+            self._remote_off_fail_at = time.monotonic()
             self.log("warn", f"仅关画面{'开启' if target else '关闭'}失败：{detail}")
             # 失败后重置自动熄屏计时，避免每隔几秒反复重试刷日志
             self._last_local_input_at = time.monotonic()
             self._update_screen_off_ui()
+        if self._remote_restore_pending:
+            self._drive_remote_exit(allow_light=ok)
 
     def _light_screen_before_exit(self) -> None:
         """退出程序前若面板仍处于仅关画面，先点亮：程序退出后本地键鼠无法再自动唤醒。"""
@@ -1143,6 +1229,9 @@ class MainWindow(QWidget):
         if is_local:
             # 无论是否处于假熄屏，本地物理键鼠输入都会重置自动熄屏计时
             self._last_local_input_at = time.monotonic()
+        if self._remote_mode:
+            # 远程会话中画面由远程模式接管：保持关闭，直到退出远程后统一点亮
+            return
         if not self._screen_off or self._screen_off_busy:
             return
         if time.monotonic() - self._screen_off_activated_at < 1.0:
@@ -1177,6 +1266,10 @@ class MainWindow(QWidget):
             return
         tick = SCREEN_OFF.last_input_tick()
         if tick is None:
+            return
+        if self._remote_mode:
+            # 远程会话中 GetLastInputInfo 会随远程操作更新，不能当作本地输入唤醒
+            self._screen_off_input_base = tick
             return
         if time.monotonic() - self._screen_off_activated_at < 1.0:
             self._screen_off_input_base = tick
@@ -1235,8 +1328,9 @@ class MainWindow(QWidget):
             btn_txt = "仅关画面"
         tip = ("只关闭显示器面板与背光，Android、Wi‑Fi 与 Agent 保持在线；"
                "移动本地鼠标或按本地键盘自动点亮，远程控制与虚拟键鼠不会点亮画面。")
-        if is_remote_session():
-            tip += " 当前为远程桌面会话：远程操作不会点亮画面，退出远程后会自动点亮。"
+        if self._remote_mode:
+            tip += (" 当前为远程桌面会话：全部配置写入已冻结（含预设与定时任务），"
+                    "画面保持关闭；退出远程后自动点亮并恢复原定时预设逻辑。")
         if self._screen_off_auto_minutes > 0:
             tip += f" 连续 {self._screen_off_auto_minutes} 分钟无本地键鼠输入会自动仅关画面。"
         if not self._screen_off_auto_wake:
@@ -1756,6 +1850,16 @@ class MainWindow(QWidget):
     def _on_windows_hdr_toggled(self, checked: bool) -> None:
         if getattr(self, "_win_hdr_busy", False):
             return
+        if self._remote_mode:
+            self.log(
+                "warn",
+                "远程桌面会话中已冻结全部配置写入（含 Windows HDR 切换），"
+                "退出远程后恢复原定时预设逻辑")
+            state = getattr(self, "_win_hdr_state", None)
+            if state is not None:
+                self._last_hdr_ui_sig = None
+                self._on_windows_hdr_state(state)
+            return
         if not self._windows_hdr_supported():
             self._refresh_windows_hdr_async()
             self.log("warn", "当前环境无法切换 Windows HDR：系统不支持或不在交互式桌面会话")
@@ -1773,6 +1877,13 @@ class MainWindow(QWidget):
     def request_windows_hdr(self, enabled: bool, source: str = "手动") -> None:
         """手动切换 Windows HDR：异步写入 + 状态回读 + 等待显示器信号域回读。"""
         if getattr(self, "_win_hdr_busy", False):
+            return
+        if self._remote_mode:
+            self.log(
+                "warn",
+                "远程桌面会话中已冻结全部配置写入（含 Windows HDR 切换），"
+                "退出远程后恢复原定时预设逻辑")
+            self._refresh_windows_hdr_async()
             return
         state = getattr(self, "_win_hdr_state", None)
         if not state or not getattr(state, "supported", False):
@@ -2742,6 +2853,9 @@ class MainWindow(QWidget):
         self._update_status_pill()
 
     def _on_reset_factory(self) -> None:
+        if self._remote_mode:
+            self.log("warn", "远程桌面会话中已冻结全部配置写入，暂不能恢复出厂设置；请退出远程后在本地操作")
+            return
         reply = QMessageBox.question(
             self, "恢复出厂设置",
             "将调用显示器自身的「按当前画面模式恢复出厂默认」功能，\n"
@@ -3408,6 +3522,12 @@ class MainWindow(QWidget):
         self._refresh_summary()
 
     def _apply_profile_now(self, profile) -> None:
+        if self._remote_mode:
+            self.log(
+                "warn",
+                "远程桌面会话中已冻结全部配置写入（含预设），暂不能手动应用预设；"
+                "退出远程后会自动恢复原定时预设逻辑")
+            return
         reason = AUTO.profile_domain_mismatch(profile, self._signal_is_hdr_optional())
         if reason and not self._auto_hdr_switch_available():
             self.log("error", f"无法应用预设「{profile.name}」：{reason}")
@@ -3898,6 +4018,12 @@ class MainWindow(QWidget):
     def _restore_active_profile(self) -> None:
         if self.automation is None:
             return
+        if self._remote_mode:
+            self.log(
+                "warn",
+                "远程桌面会话中已冻结全部配置写入，暂不能恢复预设；"
+                "退出远程后会自动恢复原定时预设逻辑")
+            return
         if not self.manager.targets():
             QMessageBox.warning(self, "提示", "请先连接显示器")
             return
@@ -4193,6 +4319,8 @@ class MainWindow(QWidget):
             pass
         if self.automation:
             self.automation.stop()
+        if hasattr(self, "_remote_state_timer"):
+            self._remote_state_timer.stop()
         if hasattr(self, "quick_panel"):
             self.quick_panel.hide_all()
         self.manager.close_all()

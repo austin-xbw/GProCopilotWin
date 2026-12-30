@@ -316,9 +316,34 @@ class AutomationEngine:
         self._last_enforce_at = 0.0
         # 仅关画面（假熄屏）期间暂停自动套用与回读：面板已断光，避免无意义的写入与状态误判
         self.screen_off_online = False
+        # 远程桌面会话配置冻结：冻结期间不套用预设、不协调定时任务、不做 HDR / 精密控光联动
+        self._frozen = False
 
     def set_screen_off_online(self, on: bool) -> None:
         self.screen_off_online = bool(on)
+
+    def set_frozen(self, frozen: bool) -> None:
+        """远程桌面会话期间冻结 / 解冻自动化（预设、定时任务、HDR 与精密控光联动）。"""
+        self._frozen = bool(frozen)
+
+    @property
+    def frozen(self) -> bool:
+        return self._frozen
+
+    def resume_after_freeze(self, reason: str = "退出远程") -> None:
+        """解除远程会话冻结后恢复原自动化逻辑：按当前生效的定时任务重新套用预设。"""
+        self._frozen = False
+        if self.screen_off_online:
+            return
+        if not self._bootstrapped:
+            self.reconcile_rules()
+            return
+        if self.restore_active_if_any(reason):
+            return
+        try:
+            self.enforce_active_rule()
+        except Exception as exc:
+            self._log("warn", f"退出远程后恢复自动化逻辑异常：{exc}")
 
     def _log(self, level: str, msg: str) -> None:
         if self.on_log:
@@ -353,7 +378,7 @@ class AutomationEngine:
                 self._log("warn", f"定时任务异常：{exc}")
 
     def _tick(self) -> None:
-        if self.screen_off_online:
+        if self.screen_off_online or self._frozen:
             return
         now = time.localtime()
         hhmm = f"{now.tm_hour:02d}:{now.tm_min:02d}"
@@ -419,6 +444,9 @@ class AutomationEngine:
         启动（或首次连上显示器）时即使上次会话已记录同一生效任务，也会
         强制重新套用一次，确保退出/重启后的临时手动调整被清除。
         """
+        if self._frozen:
+            self._log("debug", "远程桌面会话配置冻结中：跳过定时任务协调")
+            return
         now = time.localtime()
         now_min = now.tm_hour * 60 + now.tm_min
         rules = load_rules()
@@ -469,8 +497,12 @@ class AutomationEngine:
 
     def notify_connected(self) -> None:
         """显示器连接 / 重连后：首次连接时补套生效预设；已存在临时手动调整时
-        保持用户设置，不因短暂断线重连而把手动调整覆盖回预设。"""
+        保持用户设置，不因短暂断线重连而把手动调整覆盖回预设。远程会话配置
+        冻结期间不做任何套用。"""
         try:
+            if self._frozen:
+                self._log("info", "显示器已连接：远程桌面会话中已冻结全部配置，跳过重新套用预设")
+                return
             if not self._bootstrapped:
                 self.reconcile_rules()
                 return
@@ -493,6 +525,9 @@ class AutomationEngine:
 
     def restore_active_if_any(self, reason: str = "恢复自动化预设") -> bool:
         """按当前生效中的定时任务重新套用一次预设（按钮 / 退出 / 重连共用）。"""
+        if self._frozen:
+            self._log("info", "远程桌面会话中已冻结全部配置，跳过恢复自动化预设")
+            return False
         now = time.localtime()
         wanted = active_rule(load_rules(), now.tm_hour * 60 + now.tm_min)
         if wanted is None:
@@ -565,6 +600,8 @@ class AutomationEngine:
         want_hdr = profile_target_hdr(profile)
         if want_hdr is None:
             return True, None
+        if self._frozen:
+            return False, "远程桌面会话中已冻结全部配置写入，暂不能切换信号域"
         ctrls = list(targets if targets is not None else self.manager.targets())
         if not ctrls:
             return True, None
@@ -629,6 +666,8 @@ class AutomationEngine:
         保留为一次性临时调整；退出、重启、切换任务或点击「恢复自动化预设」
         时再还原为自动化预设。
         """
+        if self._frozen:
+            return
         now = time.localtime()
         wanted = active_rule(load_rules(), now.tm_hour * 60 + now.tm_min)
         if wanted is None:
@@ -663,6 +702,11 @@ class AutomationEngine:
     def apply_profile(self, profile: Profile) -> dict[str, Optional[str]]:
         """同步应用到当前同步范围内的所有显示器（必要时先联动 Windows HDR）。"""
         results: dict[str, Optional[str]] = {}
+        if self._frozen:
+            self._log(
+                "info",
+                f"远程桌面会话中已冻结全部配置，跳过应用画质方案「{profile.name}」")
+            return results
         targets = self.manager.targets()
         ok, reason = self.ensure_profile_domain(profile, targets)
         if not ok:

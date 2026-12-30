@@ -112,7 +112,19 @@ class DisplayManager:
         s = load_settings()
         self.sync_enabled: bool = bool(s.get("sync_displays", False))
         self.primary_id: Optional[str] = None
+        # 远程桌面会话配置冻结：对所有现有及新建立的控制器生效
+        self.writes_frozen: bool = False
         self.load()
+
+    def set_writes_frozen(self, frozen: bool) -> None:
+        """冻结 / 解冻全部显示器配置写入（远程会话期间使用）。"""
+        self.writes_frozen = bool(frozen)
+        for sess in self.all_sessions():
+            if sess.controller is not None:
+                try:
+                    sess.controller.set_writes_frozen(self.writes_frozen)
+                except Exception:
+                    pass
 
     # ── 凭据与会话 ────────────────────────────────────────────────────
     def load(self) -> None:
@@ -204,6 +216,7 @@ class DisplayManager:
                 pass
             raise
         ctrl = MonitorController(cli)
+        ctrl.set_writes_frozen(self.writes_frozen)
         ctrl.on_change = lambda snap, k=sess.key: self.on_change(k, snap)
         ctrl.on_log = self.on_log
         ctrl.on_disconnect = lambda exc, k=sess.key, c=cli: self._on_client_lost(k, c, exc)
@@ -236,7 +249,9 @@ class DisplayManager:
         threading.Thread(target=ctrl.subscribe, daemon=True).start()
         threading.Thread(target=ctrl.refresh, args=("audio",), daemon=True).start()
         # 恢复此前未完成的「关闭显示器网络调试」补偿（升级/卸载中断遗留）
-        if provisioning.has_pending_adb_restore(sess.cred.device_id, sess.cred.host):
+        # 远程会话配置冻结期间跳过，保留补偿标记待解冻后下次连接再执行
+        if (not self.writes_frozen
+                and provisioning.has_pending_adb_restore(sess.cred.device_id, sess.cred.host)):
             try:
                 ctrl.set_setting("adb_enabled", "0")
                 provisioning.clear_pending_adb_restore(sess.cred.device_id, sess.cred.host)

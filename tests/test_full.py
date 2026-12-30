@@ -377,12 +377,14 @@ def main():
     # 避免 MainWindow 构造时重复连接两台模拟器：先清空临时凭据，随后注入同一 manager
     from core.credentials import clear_credentials
     clear_credentials()
-    win = MainWindow()
-    # 测试隔离：默认按「控制台会话、非远程断开」运行，避免测试机本身处于 RDP
-    # 会话时影响自动熄屏 / 远程会话相关断言（第 27 节单独打桩验证远程行为）
+    # 测试隔离：默认按「控制台本地会话」运行，必须在构造 MainWindow 之前打桩
+    # （窗口初始化时会读取远程会话状态决定是否进入远程配置冻结模式）；
+    # 第 27 节单独打桩验证远程会话行为
     import ui.window as _WIN_TEST
     _WIN_TEST.is_remote_session = lambda: False
+    _WIN_TEST.remote_session_active = lambda: False
     _WIN_TEST.remote_session_disconnected = lambda: False
+    win = MainWindow()
     # 测试隔离：停止真实的 Windows HDR 周期查询，避免后台线程覆盖测试桩状态
     # 或真的切换本机 HDR 开关（各节需要时自行设置 win._win_hdr_state / 打桩）
     win._hdr_timer.stop()
@@ -2196,7 +2198,9 @@ def main():
               f"托盘点击仅关画面调用硬件关闭并进入假熄屏 (calls={_calls})")
         check(win.ov_screen_off_label.text() == "已息屏 · 在线"
               and win.btn_screen_off.text() == "点亮画面"
-              and win.automation.screen_off_online and win._screen_off_timer.isActive(),
+              and win.automation.screen_off_online
+              and (win._screen_off_timer.isActive()
+                   or (win._input_watcher.available and win._input_watcher._active)),
               "进入假熄屏后概览状态、自动化暂停与输入监听同步开启")
         check(qp.screen_off_btn.text() == "点亮画面" and qp.screen_off_btn.isChecked()
               and qp.screen_off_state.text() == "已息屏 · 在线"
@@ -3884,13 +3888,15 @@ def main():
         win._fallback_input_tick = None
         win._elevated_fallback_logged = False
 
-    print("\n=== 27. 色域 JNI 写入 / 重连保持手动调整 / 远程会话熄屏与退出点亮 ===")
+    print("\n=== 27. 色域 JNI 写入 / 重连保持手动调整 / 远程会话冻结配置·关屏·退出恢复 ===")
     import ui.window as _W27
     from ui import raw_input as _RI27
     _o_remote27 = _W27.is_remote_session
+    _o_remactive27 = _W27.remote_session_active
     _o_remdisc27 = _W27.remote_session_disconnected
     _o_find27 = SCOFF.find_mtk_tool_jar
     _o_set27 = SCOFF.set_screen_off
+    _o_tickfn27 = SCOFF.last_input_tick
     _o_log27 = win.log
     _o_minutes27 = win._screen_off_auto_minutes
     _o_lastin27 = win._last_local_input_at
@@ -3977,61 +3983,152 @@ def main():
         AUTO.save_rules([], None)
         AUTO.save_profiles([])
 
-        # 27.3 远程桌面会话：暂停自动熄屏；退出远程（会话断开）自动点亮；退出程序前点亮
+        # 27.3 远程桌面会话：冻结全部配置写入（含预设 / 定时任务 / 手动调整）并关闭画面；
+        #      退出远程后点亮画面、解除冻结并恢复原定时预设逻辑；退出程序前点亮
         _W27.is_remote_session = lambda: True
+        _W27.remote_session_active = lambda: True
         _W27.remote_session_disconnected = lambda: False
         SCOFF.find_mtk_tool_jar = lambda: "MtkDirectTool.jar"
         SCOFF.set_screen_off = _fake_set27
         win.log = lambda lv, m: (_logs27.append(m), _o_log27(lv, m))[1]
         win._set_screen_off_auto_wake(True)
         win._set_screen_off_state(False)
-        win._remote_session_logged = False
         win._screen_off_auto_minutes = 10
         win._auto_off_await_connect = False
-        win._last_local_input_at = time.monotonic() - 11 * 60
-        _calls27.clear(); _logs27.clear()
-        win._check_auto_screen_off()
-        pump(app, 0.05)
-        check(not _calls27 and not win._screen_off
-              and any("远程桌面会话" in m and "暂停" in m for m in _logs27),
-              "远程桌面会话中暂停「无本地键鼠自动仅关画面」，不会误自动熄屏")
-        win._set_screen_off_state(True)
-        win._screen_off_activated_at = time.monotonic() - 5.0
-        _W27.remote_session_disconnected = lambda: True
-        _calls27.clear(); _logs27.clear()
+        win._remote_mode = False
+        win._remote_mode_logged = False
+        win._remote_off_auto_done = False
+        win._remote_off_fail_at = 0.0
+        win._remote_restore_pending = False
+        win._apply_config_freeze(False)
+        _now27b = time.localtime()
+        _now27b_m = _now27b.tm_hour * 60 + _now27b.tm_min
+        _p27b = AUTO.Profile(name="远程恢复测试",
+                             values={"picture_mode": 2, "backlight": 66},
+                             apply_audio=False, apply_light=False)
+        AUTO.save_profiles([_p27b])
+        AUTO.save_rules([AUTO.ScheduleRule(id="remote27", profile_name="远程恢复测试",
+                                           start=_fmt27(_now27b_m - 60),
+                                           end=_fmt27(_now27b_m + 60), enabled=True)])
+        _eng_win27 = win.automation
+        _eng_win27.manager = mgr
+        _o_eng_log27 = _eng_win27.on_log
+        _o_ctrl_log27 = _ctrl27.on_log
+        _eng_win27.on_log = lambda lv, m: _logs27.append(m)
+        _ctrl27.on_log = lambda lv, m: _logs27.append(m)
+        _eng_win27._bootstrapped = True
+        _eng_win27._override_logged = None
+        _ctrl27.snapshot.signal_is_hdr = False
+        _t27.is_hdr = False
+        _host27 = win._primary_connected_host()
+
+        # 进入活动远程会话：冻结 + 自动关闭画面
+        _t27.clear(); _logs27.clear(); _calls27.clear()
         win._check_auto_screen_off()
         _deadline27 = time.monotonic() + 3.0
-        while time.monotonic() < _deadline27 and (win._screen_off or win._screen_off_busy):
+        while time.monotonic() < _deadline27 and win._screen_off_busy:
             pump(app, 0.05)
-        check(not win._screen_off and _calls27 and _calls27[-1][1] is False
-              and any("远程桌面会话已断开" in m and "自动点亮" in m for m in _logs27),
-              "远程会话断开后自动点亮画面（本地键鼠无法送达该会话）")
+        check(win._remote_mode and _ctrl27.writes_frozen and _eng_win27.frozen
+              and win._screen_off and _calls27
+              and _calls27[-1] == (_host27, True)
+              and any("检测到远程桌面会话" in m and "冻结" in m for m in _logs27),
+              "活动远程会话：冻结全部配置写入（含预设 / 定时任务）并自动关闭画面")
+
+        # 冻结期间：手动调整、预设套用、重连补套、定时任务协调全部不写入
+        _t27.clear(); _logs27.clear()
+        _back_before27 = _ctrl27.snapshot.backlight
+        _ctrl27.set_backlight(33)
+        _ctrl27.set_picture_field("color_space", 6, ["tv_picture_advanced_video_color_space"])
+        _mism27b = _ctrl27.apply_config({"backlight": 44}, verify=False, name="冻结写入测试")
+        _eng_win27.apply_profile(_p27b)
+        _eng_win27.notify_connected()
+        _eng_win27.reconcile_rules()
+        check(not _t27.commands and _mism27b == []
+              and _ctrl27.snapshot.backlight == _back_before27
+              and any("冻结全部配置写入" in m and "忽略" in m for m in _logs27)
+              and any("跳过应用画质方案" in m for m in _logs27)
+              and any("跳过重新套用预设" in m for m in _logs27),
+              "远程会话中控制器与自动化均拒绝写入：手动调整、预设套用、重连补套全部冻结")
+
+        # 远程会话中远程键鼠输入（回退轮询路径）不会触发自动点亮
+        _tick_box27 = [100]
+        SCOFF.last_input_tick = lambda: _tick_box27[0]
+        win._screen_off_activated_at = time.monotonic() - 5.0
+        win._screen_off_input_base = 100
+        _tick_box27[0] = 200
+        _calls27.clear()
+        win._poll_screen_off_input()
+        check(not _calls27 and win._screen_off,
+              "远程会话中远程键鼠输入不会触发自动点亮（回退轮询路径）")
+        SCOFF.last_input_tick = _o_tickfn27
+
+        # 退出远程：解除冻结、点亮画面，并按当前定时任务重新套用原预设
+        _W27.remote_session_active = lambda: False
+        _t27.clear(); _logs27.clear(); _calls27.clear()
+        win._check_auto_screen_off()
+        _deadline27 = time.monotonic() + 6.0
+        while time.monotonic() < _deadline27 and (
+                win._screen_off or win._screen_off_busy or win._remote_restore_pending):
+            pump(app, 0.05)
+        _backs27b = [p.get("value") for c, p in _t27.commands if c == "backlight.set"]
+        check(not win._remote_mode and not _ctrl27.writes_frozen and not _eng_win27.frozen
+              and not win._screen_off and _calls27
+              and _calls27[-1] == (_host27, False)
+              and _backs27b and _backs27b[-1] == 66
+              and any("远程桌面会话已结束" in m for m in _logs27)
+              and any("退出远程：按定时任务" in m for m in _logs27),
+              "退出远程：解除冻结、点亮画面，并按当前定时任务重新套用原预设（恢复原设定逻辑）")
+
+        # 解冻后恢复手动写入能力
+        _t27.clear()
+        _ctrl27.set_backlight(71)
+        check(any(c == "backlight.set" and int(p.get("value", 0)) == 71
+                  for c, p in _t27.commands),
+              "退出远程后恢复配置写入能力")
+
+        # 退出程序前面板仍仅关画面时先点亮
         win._set_screen_off_state(True)
         _calls27.clear(); _logs27.clear()
         win._light_screen_before_exit()
         check(_calls27 and _calls27[-1][1] is False
               and any("退出程序前点亮画面" in m for m in _logs27),
               "退出程序前面板仍仅关画面时先点亮")
-        check(isinstance(_RI27.remote_session_disconnected(), bool)
+        check(isinstance(_RI27.remote_session_active(), bool)
+              and isinstance(_RI27.remote_session_disconnected(), bool)
               and (_RI27.session_connect_state() is None
                    or isinstance(_RI27.session_connect_state(), int)),
-              "会话连接状态查询返回 int/None，远程断开判定返回 bool")
+              "会话连接状态查询返回 int/None，远程活动 / 断开判定返回 bool")
     finally:
         _W27.is_remote_session = _o_remote27
+        _W27.remote_session_active = _o_remactive27
         _W27.remote_session_disconnected = _o_remdisc27
         SCOFF.find_mtk_tool_jar = _o_find27
         SCOFF.set_screen_off = _o_set27
+        SCOFF.last_input_tick = _o_tickfn27
         win.log = _o_log27
         win._set_screen_off_state(False)
+        win._apply_config_freeze(False)
+        win._remote_mode = False
+        win._remote_mode_logged = False
+        win._remote_off_auto_done = False
+        win._remote_off_fail_at = 0.0
+        win._remote_restore_pending = False
         win._set_screen_off_auto_wake(_o_wake27)
         win._screen_off_auto_minutes = _o_minutes27
         win._last_local_input_at = _o_lastin27
         win._auto_off_await_connect = _o_await27
-        win._remote_session_logged = False
-        win._remote_disconnect_wake_logged = False
         if _eng27 is not None:
             _eng27.set_screen_off_online(False)
             _eng27.stop()
+        try:
+            win.automation.set_frozen(False)
+            win.automation._override_logged = None
+            if "_o_eng_log27" in locals():
+                win.automation.on_log = _o_eng_log27
+            if "_o_ctrl_log27" in locals():
+                _ctrl27.on_log = _o_ctrl_log27
+        except Exception:
+            pass
         AUTO.save_rules([], None)
         AUTO.save_profiles([])
 
