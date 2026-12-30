@@ -468,10 +468,24 @@ class AutomationEngine:
             self._log("info", f"定时任务离开窗口，恢复原方案：{prev}")
 
     def notify_connected(self) -> None:
-        """显示器连接 / 重连后：启动恢复或补套一次当前生效的自动化预设。"""
+        """显示器连接 / 重连后：首次连接时补套生效预设；已存在临时手动调整时
+        保持用户设置，不因短暂断线重连而把手动调整覆盖回预设。"""
         try:
             if not self._bootstrapped:
                 self.reconcile_rules()
+                return
+            if self.screen_off_online:
+                self._log("info", "显示器已连接：面板处于仅关画面，暂不重新套用预设")
+                return
+            now = time.localtime()
+            wanted = active_rule(load_rules(), now.tm_hour * 60 + now.tm_min)
+            if wanted is not None and self._override_logged:
+                profile = {p.name: p for p in load_profiles()}.get(wanted.profile_name)
+                name = profile.name if profile else wanted.profile_name
+                self._log(
+                    "info",
+                    f"显示器已连接：保持当前临时手动调整，不重新套用「{name}」"
+                    "（点击「恢复自动化预设」可还原）")
                 return
             self.restore_active_if_any("显示器已连接")
         except Exception as exc:

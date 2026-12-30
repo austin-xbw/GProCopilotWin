@@ -70,6 +70,60 @@ def is_remote_session() -> bool:
         return False
 
 
+_WTS_CONNECT_STATE = 8      # WTS_INFO_CLASS.WTSConnectState
+_WTS_DISCONNECTED = 4       # WTS_CONNECTSTATE_CLASS.WTSDisconnected
+
+
+def session_connect_state() -> Optional[int]:
+    """当前进程所在 Windows 会话的连接状态（WTS_CONNECTSTATE_CLASS）。
+
+    0 = WTSActive（活动 / 已连接），4 = WTSDisconnected（会话已断开，
+    例如远程桌面客户端退出后），查询失败返回 None。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        wts = ctypes.windll.wtsapi32
+        k32.ProcessIdToSessionId.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.ProcessIdToSessionId.restype = wintypes.BOOL
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        sid = wintypes.DWORD(0)
+        if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(sid)):
+            return None
+        buf = ctypes.c_void_p()
+        size = wintypes.DWORD(0)
+        if not wts.WTSQuerySessionInformationW(
+                None, sid.value, _WTS_CONNECT_STATE, ctypes.byref(buf), ctypes.byref(size)):
+            return None
+        try:
+            if not buf.value or size.value < ctypes.sizeof(ctypes.c_int):
+                return None
+            return int(ctypes.c_int.from_address(buf.value).value)
+        finally:
+            wts.WTSFreeMemory(buf)
+    except Exception:
+        return None
+
+
+def remote_session_disconnected() -> bool:
+    """是否处于「远程桌面会话且已断开连接」状态。
+
+    此时本地物理键鼠输入送往控制台会话（例如登录界面），本会话的 Raw Input
+    与系统输入时间都收不到任何本地输入，无法靠键鼠自动点亮显示器。
+    """
+    if not is_remote_session():
+        return False
+    return session_connect_state() == _WTS_DISCONNECTED
+
+
 def classify_device_name(name: str) -> bool:
     """设备路径是否属于本地物理键鼠（False = 虚拟 / 远程 / 无法识别）。"""
     up = (name or "").upper()

@@ -460,6 +460,20 @@ class MonitorController:
             setattr(self.snapshot, field, value)
         self._notify()
 
+    def set_picture_field(self, field: str, value: int,
+                          settings_keys: Optional[list[str]] = None) -> None:
+        """按字段是否有固件 JNI 键选择写入通道。
+
+        有 JNI 键的字段（色域 / 响应时间 / 动态清晰度 / 低蓝光 / 黑色级别延伸 /
+        HDMI RGB 范围）必须同时写 JNI 与 Settings 镜像：快照回读时 JNI 会覆盖
+        Settings，只写 Settings 时若固件未同步，回读会一直停在旧值（例如预设里的
+        「色域 DCI-P3」永远回读为「自动」）。
+        """
+        if field in C.JNI_KEY_FOR_FIELD:
+            self.set_picture_jni_field(field, int(value), settings_keys or [])
+        else:
+            self.set_picture_setting_field(field, int(value), settings_keys or [])
+
     def set_color_temp(self, ui_value: int) -> None:
         ui_value = int(ui_value)
         mtk = C.COLOR_TEMP_TO_MTK.get(ui_value)
@@ -635,7 +649,7 @@ class MonitorController:
                                      int(v["blue_gain"]))
         for field, keys in self._SETTING_FIELD_KEYS:
             if v.get(field) is not None:
-                self.set_picture_setting_field(field, int(v[field]), keys)
+                self.set_picture_field(field, int(v[field]), keys)
         if v.get("hdr_tone_mapping") is not None:
             self.set_hdr_tone_mapping(int(v["hdr_tone_mapping"]))
         if v.get("gamma") is not None:

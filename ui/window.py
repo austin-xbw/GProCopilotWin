@@ -57,7 +57,8 @@ from core.snapshot import AUDIO_FIELDS, LIGHT_FIELDS, Snapshot
 from .dialogs import AppleDialog, ConfirmDialog, styled_combo
 from .icons import IconLabel, make_icon, source_icon_name
 from .quick_panel import QuickPanel
-from .raw_input import LocalInputWatcher, foreground_blocks_raw_input
+from .raw_input import (LocalInputWatcher, foreground_blocks_raw_input,
+                        is_remote_session, remote_session_disconnected)
 from .theme import apply_window_backdrop, build_qss, is_system_dark, paint_app_background, palette
 from .widgets import (
     Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlSpin, ControlToggle, DisplayIcon,
@@ -460,6 +461,9 @@ class MainWindow(QWidget):
         self._fallback_input_tick: Optional[int] = None
         self._elevated_fallback_logged = False
         self._auto_off_await_connect = True
+        # 远程桌面会话：收不到本地物理键鼠，暂停自动熄屏并在退出远程后自动点亮
+        self._remote_session_logged = False
+        self._remote_disconnect_wake_logged = False
 
         # 跨线程 UI 桥与串行命令队列（防抖 + 顺序执行）
         self.bridge = UiBridge()
@@ -879,6 +883,7 @@ class MainWindow(QWidget):
 
     def _set_screen_off_state(self, off: bool) -> None:
         self._screen_off = bool(off)
+        self._remote_disconnect_wake_logged = False
         if self.automation is not None:
             self.automation.set_screen_off_online(self._screen_off)
         if self._screen_off:
@@ -999,8 +1004,40 @@ class MainWindow(QWidget):
         self._last_local_input_at = now
         return True
 
+    def _check_remote_session_disconnect_wake(self) -> None:
+        """远程桌面会话已断开且面板处于仅关画面：本会话收不到任何本地键鼠，
+        在退出远程后自动点亮画面，避免本地键鼠无法唤醒。"""
+        if not self._screen_off or self._screen_off_busy:
+            return
+        if not self._screen_off_auto_wake:
+            return
+        try:
+            disconnected = bool(remote_session_disconnected())
+        except Exception:
+            disconnected = False
+        if not disconnected:
+            return
+        if not self._remote_disconnect_wake_logged:
+            self._remote_disconnect_wake_logged = True
+            self.log(
+                "info",
+                "远程桌面会话已断开，本会话无法接收本地键鼠输入，自动点亮画面")
+        self.toggle_screen_off(False, source="远程断开")
+
     def _check_auto_screen_off(self) -> None:
         """定时检查：连续 N 分钟无本地物理键鼠输入且显示器在线时自动仅关画面。"""
+        if is_remote_session():
+            # 远程桌面会话中本地物理键鼠输入送往控制台会话，本会话收不到，
+            # 自动熄屏计时不成立：暂停自动熄屏，并在退出远程后自动点亮
+            if not self._remote_session_logged:
+                self._remote_session_logged = True
+                self.log(
+                    "info",
+                    "当前为远程桌面会话，无法感知本地键鼠，已暂停「无本地键鼠自动仅关画面」；"
+                    "退出远程后会自动点亮画面")
+            self._check_remote_session_disconnect_wake()
+            return
+        self._remote_session_logged = False
         minutes = self._screen_off_auto_minutes
         if minutes <= 0 or self._screen_off or self._screen_off_busy:
             # 即使关闭自动熄屏或已处于假熄屏，也要检查管理员权限前台应用的输入兜底
@@ -1081,6 +1118,25 @@ class MainWindow(QWidget):
             # 失败后重置自动熄屏计时，避免每隔几秒反复重试刷日志
             self._last_local_input_at = time.monotonic()
             self._update_screen_off_ui()
+
+    def _light_screen_before_exit(self) -> None:
+        """退出程序前若面板仍处于仅关画面，先点亮：程序退出后本地键鼠无法再自动唤醒。"""
+        if not self._screen_off or self._screen_off_busy:
+            return
+        host = self._primary_connected_host()
+        if host is None:
+            return
+        try:
+            jar = SCREEN_OFF.find_mtk_tool_jar()
+            if jar is None:
+                return
+            ok, detail = SCREEN_OFF.set_screen_off(host, off=False, jar=jar)
+            if ok:
+                self.log("info", "退出程序前点亮画面（避免退出后键鼠无法唤醒）")
+            else:
+                self.log("warn", f"退出程序前点亮画面失败：{detail}")
+        except Exception as exc:
+            self.log("warn", f"退出程序前点亮画面失败：{exc}")
 
     def _on_screen_off_input_event(self, is_local: bool, device_name: str) -> None:
         """Raw Input 回调：只有本地物理键鼠才自动点亮，远程 / 虚拟键鼠只记录一次。"""
@@ -1179,6 +1235,8 @@ class MainWindow(QWidget):
             btn_txt = "仅关画面"
         tip = ("只关闭显示器面板与背光，Android、Wi‑Fi 与 Agent 保持在线；"
                "移动本地鼠标或按本地键盘自动点亮，远程控制与虚拟键鼠不会点亮画面。")
+        if is_remote_session():
+            tip += " 当前为远程桌面会话：远程操作不会点亮画面，退出远程后会自动点亮。"
         if self._screen_off_auto_minutes > 0:
             tip += f" 连续 {self._screen_off_auto_minutes} 分钟无本地键鼠输入会自动仅关画面。"
         if not self._screen_off_auto_wake:
@@ -2563,7 +2621,7 @@ class MainWindow(QWidget):
             dk = "disp_" + field
             w.currentChanged.connect(lambda v, f=field, k=keys, d=dk: self._command(
                 lambda: self.manager.broadcast(
-                    lambda c, x=v, f=f, k=k: c.set_picture_setting_field(f, x, k)), d, 0))
+                    lambda c, x=v, f=f, k=k: c.set_picture_field(f, x, k)), d, 0))
         self.disp_gamma.currentChanged.connect(
             lambda v: self._command(lambda: self.manager.broadcast(
                 lambda c, x=v: c.set_picture_jni_field("gamma", x, ["picture_gamma_mode"])),
@@ -4126,6 +4184,8 @@ class MainWindow(QWidget):
             self.hide()
             self._tray.show_message("GPro Copilot 已驻留托盘", "点击托盘图标可重新打开控制面板")
             return
+        # 退出前若面板仍处于仅关画面，先点亮：程序退出后本地键鼠无法再自动唤醒
+        self._light_screen_before_exit()
         # 退出前按生效中的自动化预设还原一次（重启后同样会强制套用）
         try:
             self._restore_active_on_exit()

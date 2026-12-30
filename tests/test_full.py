@@ -378,6 +378,11 @@ def main():
     from core.credentials import clear_credentials
     clear_credentials()
     win = MainWindow()
+    # 测试隔离：默认按「控制台会话、非远程断开」运行，避免测试机本身处于 RDP
+    # 会话时影响自动熄屏 / 远程会话相关断言（第 27 节单独打桩验证远程行为）
+    import ui.window as _WIN_TEST
+    _WIN_TEST.is_remote_session = lambda: False
+    _WIN_TEST.remote_session_disconnected = lambda: False
     # 测试隔离：停止真实的 Windows HDR 周期查询，避免后台线程覆盖测试桩状态
     # 或真的切换本机 HDR 开关（各节需要时自行设置 win._win_hdr_state / 打桩）
     win._hdr_timer.stop()
@@ -3878,6 +3883,157 @@ def main():
         win._auto_off_await_connect = _o_await26
         win._fallback_input_tick = None
         win._elevated_fallback_logged = False
+
+    print("\n=== 27. 色域 JNI 写入 / 重连保持手动调整 / 远程会话熄屏与退出点亮 ===")
+    import ui.window as _W27
+    from ui import raw_input as _RI27
+    _o_remote27 = _W27.is_remote_session
+    _o_remdisc27 = _W27.remote_session_disconnected
+    _o_find27 = SCOFF.find_mtk_tool_jar
+    _o_set27 = SCOFF.set_screen_off
+    _o_log27 = win.log
+    _o_minutes27 = win._screen_off_auto_minutes
+    _o_lastin27 = win._last_local_input_at
+    _o_wake27 = win._screen_off_auto_wake
+    _o_await27 = win._auto_off_await_connect
+    _ctrl27 = mgr.primary_session().controller
+    _t27 = a if _ctrl27.client.device_id == a.device_id else b
+    _calls27: list[tuple[str, bool]] = []
+    _logs27: list[str] = []
+    _eng27 = None
+
+    def _fake_set27(host, off, *, runner=None, jar=None):
+        _calls27.append((host, bool(off)))
+        return True, ("面板已关闭（仅关画面）" if off else "面板已点亮")
+
+    try:
+        # 27.1 预设里的色域等 JNI 字段必须同时写 JNI，避免只写 Settings 回读仍停在旧值
+        _ctrl27.snapshot.signal_is_hdr = False
+        _t27.is_hdr = False
+        _t27.settings["tv_picture_advanced_video_color_space"] = "0"
+        _t27.settings["tv_picture_video_color_space"] = "0"
+        _t27.jni["g_video__vid_gamut_mapping_mode"] = 0
+        _t27.clear()
+        _ctrl27.refresh("overview", wait=True)
+        check(_ctrl27.snapshot.color_space == 0, "色域回读初始为自动")
+        _mism27 = _ctrl27.apply_config({"color_space": 6}, name="色域写入测试")
+        _jni_gamut27 = [p.get("value") for c, p in _t27.commands
+                        if c == "jni.set" and p.get("key") == "g_video__vid_gamut_mapping_mode"]
+        _set_gamut27 = [str(p.get("value")) for c, p in _t27.commands
+                        if c == "setting.set"
+                        and p.get("key") == "tv_picture_advanced_video_color_space"]
+        check(_jni_gamut27 == [6] and _set_gamut27 == ["6"] and not _mism27
+              and _ctrl27.snapshot.color_space == 6,
+              "预设写入色域 DCI-P3 同时写 JNI 与 Settings，回读一致不再误报未对齐")
+        _t27.clear()
+        _ctrl27.set_picture_field("contrast", 47, ["picture_contrast"])
+        _ctrl27.set_picture_field("response_time", 1, ["picture_response_time"])
+        _has_jni_contrast27 = any(c == "jni.set" and p.get("key") == "g_video__clr_contrast"
+                                  for c, p in _t27.commands)
+        _has_jni_resp27 = any(c == "jni.set" and p.get("key") == "g_video__vid_od_response_time"
+                              and int(p.get("value", 0)) == 1 for c, p in _t27.commands)
+        check(_has_jni_resp27 and not _has_jni_contrast27,
+              "set_picture_field：响应时间写 JNI，对比度仅写 Settings")
+        _ctrl27.refresh("overview", wait=True)
+
+        # 27.2 重连时若已有临时手动调整，不再自动套用预设覆盖
+        _now27 = time.localtime()
+        _now27_m = _now27.tm_hour * 60 + _now27.tm_min
+        _fmt27 = lambda m: f"{(m % 1440) // 60:02d}:{(m % 1440) % 60:02d}"
+        _p27 = AUTO.Profile(name="重连保持测试",
+                            values={"picture_mode": 2, "backlight": 55},
+                            apply_audio=False, apply_light=False)
+        AUTO.save_profiles([_p27])
+        AUTO.save_rules([AUTO.ScheduleRule(id="reconn27", profile_name="重连保持测试",
+                                           start=_fmt27(_now27_m - 60),
+                                           end=_fmt27(_now27_m + 60), enabled=True)])
+        _ctrl27.snapshot.signal_is_hdr = False
+        _eng27 = AUTO.AutomationEngine(mgr, lambda lv, m: _logs27.append(m))
+        _eng27._bootstrapped = True
+        _eng27.restore_active_if_any("测试初始套用")
+        _ctrl27.refresh("overview", wait=True)
+        check(_ctrl27.snapshot.backlight == 55, "重连测试：初始已套用预设背光 55")
+        _ctrl27.set_backlight(80)
+        _ctrl27.refresh("overview", wait=True)
+        _eng27.enforce_active_rule()
+        check(_eng27._override_logged is not None, "手动改背光后识别为临时手动调整")
+        _t27.clear()
+        _eng27.notify_connected()
+        _backs27 = [p.get("value") for c, p in _t27.commands if c == "backlight.set"]
+        check(not _backs27 and any("保持当前临时手动调整" in m for m in _logs27),
+              "重连时保持临时手动调整，不重新套用预设覆盖用户设置")
+        _t27.clear()
+        _ok27 = _eng27.restore_active_if_any("手动恢复")
+        _backs27 = [p.get("value") for c, p in _t27.commands if c == "backlight.set"]
+        check(_ok27 and _backs27 and _backs27[-1] == 55 and _eng27._override_logged is None,
+              "点击恢复自动化预设仍可套用回预设值")
+        _eng27._override_logged = None
+        _eng27.set_screen_off_online(True)
+        _t27.clear()
+        _eng27.notify_connected()
+        check(not any(c == "backlight.set" for c, _ in _t27.commands),
+              "仅关画面期间重连暂不重新套用预设")
+        _eng27.set_screen_off_online(False)
+        AUTO.save_rules([], None)
+        AUTO.save_profiles([])
+
+        # 27.3 远程桌面会话：暂停自动熄屏；退出远程（会话断开）自动点亮；退出程序前点亮
+        _W27.is_remote_session = lambda: True
+        _W27.remote_session_disconnected = lambda: False
+        SCOFF.find_mtk_tool_jar = lambda: "MtkDirectTool.jar"
+        SCOFF.set_screen_off = _fake_set27
+        win.log = lambda lv, m: (_logs27.append(m), _o_log27(lv, m))[1]
+        win._set_screen_off_auto_wake(True)
+        win._set_screen_off_state(False)
+        win._remote_session_logged = False
+        win._screen_off_auto_minutes = 10
+        win._auto_off_await_connect = False
+        win._last_local_input_at = time.monotonic() - 11 * 60
+        _calls27.clear(); _logs27.clear()
+        win._check_auto_screen_off()
+        pump(app, 0.05)
+        check(not _calls27 and not win._screen_off
+              and any("远程桌面会话" in m and "暂停" in m for m in _logs27),
+              "远程桌面会话中暂停「无本地键鼠自动仅关画面」，不会误自动熄屏")
+        win._set_screen_off_state(True)
+        win._screen_off_activated_at = time.monotonic() - 5.0
+        _W27.remote_session_disconnected = lambda: True
+        _calls27.clear(); _logs27.clear()
+        win._check_auto_screen_off()
+        _deadline27 = time.monotonic() + 3.0
+        while time.monotonic() < _deadline27 and (win._screen_off or win._screen_off_busy):
+            pump(app, 0.05)
+        check(not win._screen_off and _calls27 and _calls27[-1][1] is False
+              and any("远程桌面会话已断开" in m and "自动点亮" in m for m in _logs27),
+              "远程会话断开后自动点亮画面（本地键鼠无法送达该会话）")
+        win._set_screen_off_state(True)
+        _calls27.clear(); _logs27.clear()
+        win._light_screen_before_exit()
+        check(_calls27 and _calls27[-1][1] is False
+              and any("退出程序前点亮画面" in m for m in _logs27),
+              "退出程序前面板仍仅关画面时先点亮")
+        check(isinstance(_RI27.remote_session_disconnected(), bool)
+              and (_RI27.session_connect_state() is None
+                   or isinstance(_RI27.session_connect_state(), int)),
+              "会话连接状态查询返回 int/None，远程断开判定返回 bool")
+    finally:
+        _W27.is_remote_session = _o_remote27
+        _W27.remote_session_disconnected = _o_remdisc27
+        SCOFF.find_mtk_tool_jar = _o_find27
+        SCOFF.set_screen_off = _o_set27
+        win.log = _o_log27
+        win._set_screen_off_state(False)
+        win._set_screen_off_auto_wake(_o_wake27)
+        win._screen_off_auto_minutes = _o_minutes27
+        win._last_local_input_at = _o_lastin27
+        win._auto_off_await_connect = _o_await27
+        win._remote_session_logged = False
+        win._remote_disconnect_wake_logged = False
+        if _eng27 is not None:
+            _eng27.set_screen_off_online(False)
+            _eng27.stop()
+        AUTO.save_rules([], None)
+        AUTO.save_profiles([])
 
     # 还原默认设置并清理
     s_obj = load_settings()
