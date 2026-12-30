@@ -989,6 +989,38 @@ def main():
         except WH.WindowsHdrError as exc:
             fail_readback = "回读校验失败" in str(exc)
         check(fail_readback, "Windows HDR 回读校验失败会报错（不允许假成功）")
+
+        # 远程桌面会话：Windows 仅暴露 Default_Monitor 虚拟路径，不能误选为物理显示器
+        remote_tgt = _mk_target(
+            "",
+            r"\\?\DISPLAY#Default_Monitor#1&c528b8a&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            0xFFFFFFFF, True, False)
+        WH._enumerate_targets = lambda: [remote_tgt]
+        st_remote = WH.query()
+        check(not st_remote.supported and "远程桌面" in (st_remote.error or ""),
+              "远程桌面 Default_Monitor 不当作可控物理显示器（查询返回明确原因）")
+        try:
+            WH.set_enabled(True, wait=True, timeout=0.1)
+            remote_err = ""
+        except WH.WindowsHdrError as exc:
+            remote_err = str(exc)
+        check("远程桌面" in remote_err and "code=31" not in remote_err,
+              "远程桌面会话下切换 Windows HDR 直接给出明确原因而非 code=31")
+        WH._enumerate_targets = lambda: [remote_tgt, fake_targets[1]]
+        check([t.name for t in WH._select_targets(WH._enumerate_targets())] == ["Mi Monitor"],
+              "远程虚拟显示器与物理显示器并存时只选物理显示器")
+        # 远程桌面下应用 SDR 预设：返回明确原因，不再误报「Windows HDR 已关闭，但信号域仍是 HDR」
+        WH._enumerate_targets = lambda: [remote_tgt]
+        _ctrl_hdr13 = mgr.primary_session().controller
+        _sig13 = _ctrl_hdr13.snapshot.signal_is_hdr
+        _ctrl_hdr13.snapshot.signal_is_hdr = True
+        try:
+            _okr13, _reason13 = win.automation.ensure_profile_domain(
+                AUTO.Profile(name="远程SDR", values={"picture_mode": 2}), [_ctrl_hdr13])
+            check(not _okr13 and "远程桌面" in (_reason13 or ""),
+                  "远程桌面会话切换 SDR 预设返回明确的远程会话原因")
+        finally:
+            _ctrl_hdr13.snapshot.signal_is_hdr = _sig13
     finally:
         WH._user32 = _orig_user32
         WH._enumerate_targets = _orig_enum

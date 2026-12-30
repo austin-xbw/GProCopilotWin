@@ -39,6 +39,18 @@ _VDISPLAY_HINTS = (
 )
 _MONITOR_HINTS = ("redmi", "xiaomi", "mi monitor", "g pro", "gpro")
 
+# 远程桌面（RDP）会话的虚拟显示路径：Windows 会暴露为 Default_Monitor，
+# 其 outputTechnology 常为 0xFFFFFFFF。它不是物理显示器，既不能代表
+# 真实显示器的 HDR 信号域，也不允许 DisplayConfigSetDeviceInfo 写入
+# （会返回 code=31 显示设备未就绪）。
+_REMOTE_DISPLAY_HINTS = (
+    "default_monitor", "rdpdd", "remote display", "indirect display",
+)
+REMOTE_SESSION_ERROR = (
+    "当前为远程桌面会话，Windows HDR 无法在远程会话中切换；"
+    "请在主机本地会话操作，或在显示器端手动切换信号域"
+)
+
 _ACTION_LOCK = threading.RLock()
 
 
@@ -294,9 +306,17 @@ def _is_virtual(target: _DisplayTarget) -> bool:
     return any(hint in text for hint in _VDISPLAY_HINTS)
 
 
+def _is_remote_display(target: _DisplayTarget) -> bool:
+    """是否为远程桌面 / 间接显示虚拟路径（不能用于 HDR 联动）。"""
+    text = f"{target.name} {target.device_path}".lower()
+    if any(hint in text for hint in _REMOTE_DISPLAY_HINTS):
+        return True
+    return int(target.technology) == 0xFFFFFFFF
+
+
 def _select_targets(targets: list[_DisplayTarget]) -> list[_DisplayTarget]:
-    """选出应由本程序联动控制的物理 HDR 显示器（排除虚拟屏/内置屏）。"""
-    avail = [t for t in targets if t.available]
+    """选出应由本程序联动控制的物理 HDR 显示器（排除远程/虚拟屏/内置屏）。"""
+    avail = [t for t in targets if t.available and not _is_remote_display(t)]
     if not avail:
         return []
     physical = [t for t in avail if not _is_virtual(t)]
@@ -376,6 +396,8 @@ def query() -> WindowsHdrState:
             targets = _enumerate_targets()
             selected = _select_targets(targets)
             if not selected:
+                if any(_is_remote_display(t) for t in targets):
+                    return WindowsHdrState(error=REMOTE_SESSION_ERROR)
                 return WindowsHdrState(error="未找到可用的活跃显示器")
             target = selected[0]
             return WindowsHdrState(
@@ -409,6 +431,8 @@ def set_enabled(enabled: bool, wait: bool = True, timeout: float = 3.5,
         if target_key:
             selected = [t for t in selected if t.stable_key == target_key]
         if not selected:
+            if any(_is_remote_display(t) for t in targets):
+                raise WindowsHdrError(REMOTE_SESSION_ERROR)
             raise WindowsHdrError("未找到可用的活跃显示器")
         if not any(t.hdr_supported for t in selected):
             name = selected[0].name or "当前显示器"

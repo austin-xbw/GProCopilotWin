@@ -2874,6 +2874,7 @@ class MainWindow(QWidget):
         if level == "error" and (
                 "Windows HDR 切换失败" in message
                 or "Windows HDR 回读校验失败" in message
+                or "无法自动切换 Windows HDR" in message
                 or "信号域回读仍不是" in message):
             self._show_warning_popup(
                 "Windows HDR", message,
