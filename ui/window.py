@@ -58,7 +58,8 @@ from .dialogs import AppleDialog, ConfirmDialog, styled_combo
 from .icons import IconLabel, make_icon, source_icon_name
 from .quick_panel import QuickPanel
 from .raw_input import (LocalInputWatcher, foreground_blocks_raw_input,
-                        is_remote_session, remote_session_active)
+                        is_remote_session, remote_session_active,
+                        session_connect_state)
 from .theme import apply_window_backdrop, build_qss, is_system_dark, paint_app_background, palette
 from .widgets import (
     Banner, Card, ClickableFrame, ControlPicker, ControlSlider, ControlSpin, ControlToggle, DisplayIcon,
@@ -468,6 +469,9 @@ class MainWindow(QWidget):
         self._remote_off_fail_at = 0.0
         self._remote_off_auto_done = False
         self._remote_restore_pending = False
+        # 上次检查时会话是否可切换 Windows HDR（交互式本地会话）；用于会话恢复后重试暂缓的预设
+        self._last_session_interactive: Optional[bool] = None
+        self._deferred_retry_running = False
 
         # 跨线程 UI 桥与串行命令队列（防抖 + 顺序执行）
         self.bridge = UiBridge()
@@ -880,11 +884,12 @@ class MainWindow(QWidget):
     def _on_monitor_status(self, msg: str) -> None:
         self._update_status_pill()
         if not self.manager.connected_sessions():
-            # 连接中断后物理状态未知，按亮屏处理并停止输入轮询
+            # 连接中断后物理状态未知，按亮屏处理并停止输入轮询；但面板此前处于
+            # 仅关画面时，自动化保持暂停直到重连后硬件回读确认，避免断线瞬间误套预设
             self._screen_off_synced_host = None
             self._screen_off_sync_retries = 0
             if self._screen_off:
-                self._set_screen_off_state(False)
+                self._set_screen_off_state(False, keep_panel_off_pause=True)
         self._update_screen_off_ui()
         if self.manager.connected_sessions():
             # 首次连接 / 重连后从硬件回读面板状态，避免程序重启后误以为亮屏
@@ -900,10 +905,13 @@ class MainWindow(QWidget):
         sess = primary if primary is not None and primary in conn else conn[0]
         return sess.cred.host if sess is not None and sess.cred else None
 
-    def _set_screen_off_state(self, off: bool) -> None:
+    def _set_screen_off_state(self, off: bool, keep_panel_off_pause: bool = False) -> None:
         self._screen_off = bool(off)
         if self.automation is not None:
-            self.automation.set_screen_off_online(self._screen_off)
+            # keep_panel_off_pause：连接中断等场景下界面按亮屏处理，但面板物理上
+            # 可能仍处于仅关画面，自动化保持暂停直到重连后硬件回读确认
+            self.automation.set_screen_off_online(
+                self._screen_off or bool(keep_panel_off_pause))
         if self._screen_off:
             self._screen_off_activated_at = time.monotonic()
             self._screen_off_ignored_logged = False
@@ -923,7 +931,30 @@ class MainWindow(QWidget):
                 self._sync_input_watcher_active()
             if hasattr(self, "_screen_off_timer"):
                 self._screen_off_timer.stop()
+            # 面板点亮后：重试此前因非交互式会话无法切换 Windows HDR 而暂缓的预设
+            self._schedule_deferred_retry("画面点亮")
         self._update_screen_off_ui()
+
+    def _schedule_deferred_retry(self, reason: str) -> None:
+        """会话恢复可交互 / 面板点亮后：异步重试此前暂缓的预设套用。"""
+        auto = self.automation
+        if auto is None or not auto.has_deferred_domain():
+            return
+        if self._remote_mode or getattr(self, "_deferred_retry_running", False):
+            return
+        if auto.screen_off_online or not self._session_can_switch_hdr():
+            return
+        self._deferred_retry_running = True
+
+        def work():
+            try:
+                auto.retry_deferred(reason)
+            except Exception as exc:
+                self.log("warn", f"重试暂缓套用预设失败：{exc}")
+            finally:
+                self._deferred_retry_running = False
+
+        threading.Thread(target=work, daemon=True, name="gpro-retry-deferred").start()
 
     def _sync_input_watcher_active(self) -> None:
         """Raw Input 监听在假熄屏期间或启用自动仅关画面计时时保持激活。"""
@@ -968,6 +999,9 @@ class MainWindow(QWidget):
                 if self._screen_off_sync_retries < 3:
                     self._screen_off_sync_retries += 1
                     QTimer.singleShot(3000, self._sync_screen_off_from_hardware)
+                elif self.automation is not None:
+                    # 多次回读失败：释放连接中断时保留的自动化暂停，避免一直卡住
+                    self.automation.set_screen_off_online(self._screen_off)
             return
         self._screen_off_sync_retries = 0
         if host != self._primary_connected_host():
@@ -987,6 +1021,11 @@ class MainWindow(QWidget):
             self._set_screen_off_state(off)
         else:
             self.log("info", f"面板状态回读：{'仅关画面（已息屏）' if off else '亮屏'}")
+            if self.automation is not None:
+                # 回读确认面板确实亮屏 / 关闭：解除连接中断时保留的自动化暂停
+                self.automation.set_screen_off_online(self._screen_off)
+            if not off:
+                self._schedule_deferred_retry("画面点亮")
             self._update_screen_off_ui()
 
     def _check_elevated_foreground_input(self, now: float) -> bool:
@@ -1101,12 +1140,30 @@ class MainWindow(QWidget):
             active = False
         if active:
             self._enter_remote_mode()
+            self._last_session_interactive = False
             return True
         if self._remote_mode:
             self._exit_remote_mode()
         elif self._remote_restore_pending:
             self._drive_remote_exit()
+        # 会话从「非交互式」（如已断开的远程桌面会话）恢复为本地控制台会话：
+        # 此前因无法切换 Windows HDR 而暂缓的预设自动重试
+        interactive = self._session_can_switch_hdr()
+        if self._last_session_interactive is False and interactive:
+            self._schedule_deferred_retry("进入本地控制台会话")
+        self._last_session_interactive = interactive
         return False
+
+    @staticmethod
+    def _session_can_switch_hdr() -> bool:
+        """当前会话是否可切换 Windows HDR（交互式本地控制台会话）。"""
+        try:
+            if is_remote_session():
+                return False
+            state = session_connect_state()
+            return state is None or state == 0
+        except Exception:
+            return True
 
     def _check_auto_screen_off(self) -> None:
         """定时检查：远程会话模式切换；本地时连续 N 分钟无本地物理键鼠输入自动仅关画面。"""

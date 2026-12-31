@@ -318,6 +318,10 @@ class AutomationEngine:
         self.screen_off_online = False
         # 远程桌面会话配置冻结：冻结期间不套用预设、不协调定时任务、不做 HDR / 精密控光联动
         self._frozen = False
+        # 当前会话暂时无法切换 Windows HDR（已断开的远程会话 / 非交互式会话）时暂缓的预设名
+        self._domain_pending: Optional[str] = None
+        self._domain_pending_key: Optional[str] = None
+        self._domain_deferred = False
 
     def set_screen_off_online(self, on: bool) -> None:
         self.screen_off_online = bool(on)
@@ -509,6 +513,12 @@ class AutomationEngine:
             if self.screen_off_online:
                 self._log("info", "显示器已连接：面板处于仅关画面，暂不重新套用预设")
                 return
+            if self._domain_pending:
+                self._log(
+                    "info",
+                    f"显示器已连接：当前会话暂无法切换 Windows HDR，"
+                    f"继续暂缓套用「{self._domain_pending}」")
+                return
             now = time.localtime()
             wanted = active_rule(load_rules(), now.tm_hour * 60 + now.tm_min)
             if wanted is not None and self._override_logged:
@@ -542,6 +552,26 @@ class AutomationEngine:
         results = self.apply_profile(profile)
         self._override_logged = None
         return bool(results) and all(v is None for v in results.values())
+
+    def has_deferred_domain(self) -> bool:
+        """是否存在因当前会话无法切换 Windows HDR 而暂缓的预设套用。"""
+        return bool(self._domain_pending)
+
+    def retry_deferred(self, reason: str = "进入本地控制台会话") -> bool:
+        """会话恢复可交互后，重新套用此前因无法切换 Windows HDR 而暂缓的预设。"""
+        if self._frozen or self.screen_off_online or not self._domain_pending:
+            return False
+        now = time.localtime()
+        if active_rule(load_rules(), now.tm_hour * 60 + now.tm_min) is None:
+            # 没有生效中的定时任务：暂缓项已无意义
+            self._domain_pending = None
+            self._domain_pending_key = None
+            return False
+        if self.restore_active_if_any(reason):
+            self._domain_pending = None
+            self._domain_pending_key = None
+            return True
+        return False
 
     def active_override(self) -> tuple[Optional[ScheduleRule], Optional[Profile],
                                        list[tuple[str, object, object]]]:
@@ -600,6 +630,7 @@ class AutomationEngine:
         want_hdr = profile_target_hdr(profile)
         if want_hdr is None:
             return True, None
+        self._domain_deferred = False
         if self._frozen:
             return False, "远程桌面会话中已冻结全部配置写入，暂不能切换信号域"
         ctrls = list(targets if targets is not None else self.manager.targets())
@@ -616,16 +647,27 @@ class AutomationEngine:
             if not auto_hdr_switch_enabled():
                 return False, ("当前显示器信号域与预设不一致，且已关闭"
                                "「自动切换 Windows HDR」；请手动切换信号域")
+            if WIN_HDR.session_blocks_hdr_switch():
+                # 已断开的远程桌面会话 / 非交互式会话：DisplayConfig 不可用，
+                # 不是永久失败，进入本地控制台会话后由 retry_deferred 自动补套
+                self._domain_deferred = True
+                return False, WIN_HDR.NON_INTERACTIVE_SESSION_ERROR
             state = WIN_HDR.query()
             if not state.supported:
                 detail = state.error or "当前显示器或系统不支持 Windows HDR 切换"
+                if self._hdr_switch_deferred(detail):
+                    self._domain_deferred = True
+                    return False, f"暂无法切换 Windows HDR：{detail}"
                 return False, f"无法自动切换 Windows HDR：{detail}"
             domain_text = "HDR" if want_hdr else "SDR"
             with WIN_HDR.action_lock():
                 state = WIN_HDR.query()
                 if not state.supported:
-                    return False, (f"无法自动切换 Windows HDR："
-                                   f"{state.error or '当前显示器不支持'}")
+                    detail = state.error or "当前显示器不支持"
+                    if self._hdr_switch_deferred(detail):
+                        self._domain_deferred = True
+                        return False, f"暂无法切换 Windows HDR：{detail}"
+                    return False, f"无法自动切换 Windows HDR：{detail}"
                 if state.enabled != want_hdr:
                     self._log(
                         "info",
@@ -639,6 +681,9 @@ class AutomationEngine:
                 try:
                     state = WIN_HDR.set_enabled(want_hdr, wait=True)
                 except Exception as exc:
+                    if self._hdr_switch_deferred(str(exc)):
+                        self._domain_deferred = True
+                        return False, f"暂无法切换 Windows HDR：{exc}"
                     return False, f"切换 Windows HDR 失败：{exc}"
                 if bool(state.enabled) != want_hdr:
                     return False, (
@@ -659,6 +704,14 @@ class AutomationEngine:
                     f"显示器信号回读为 {domain_text}")
                 return True, None
 
+    @staticmethod
+    def _hdr_switch_deferred(detail: str) -> bool:
+        """错误是否属于「当前会话暂时无法切换 Windows HDR」（非交互式 / 远程会话）。"""
+        low = str(detail or "").lower()
+        return any(k in low for k in (
+            "交互式", "没有权限访问当前桌面会话", "远程桌面会话",
+            "code=5", "access is denied"))
+
     def enforce_active_rule(self) -> None:
         """检测与生效定时任务不一致的临时手动调整，只记录日志不自动回弹。
 
@@ -667,6 +720,9 @@ class AutomationEngine:
         时再还原为自动化预设。
         """
         if self._frozen:
+            return
+        if self._domain_pending:
+            # 信号域切换被暂缓（非交互式会话）：此时的不一致不是用户手动调整，不提示
             return
         now = time.localtime()
         wanted = active_rule(load_rules(), now.tm_hour * 60 + now.tm_min)
@@ -710,6 +766,21 @@ class AutomationEngine:
         targets = self.manager.targets()
         ok, reason = self.ensure_profile_domain(profile, targets)
         if not ok:
+            if self._domain_deferred:
+                # 当前会话无法切换 Windows HDR：暂缓套用（不是失败，也不是手动调整），
+                # 进入本地控制台会话后由 retry_deferred 自动补套
+                self._domain_deferred = False
+                mark = f"{profile.name}|{reason}"
+                first = self._domain_pending_key != mark
+                self._domain_pending = profile.name
+                self._domain_pending_key = mark
+                if first:
+                    self._log(
+                        "info",
+                        f"暂缓套用「{profile.name}」：{reason}；进入本地控制台会话后自动套用")
+                return results
+            self._domain_pending = None
+            self._domain_pending_key = None
             for ctrl in targets:
                 results[ctrl.client.device_id.lower()] = reason or "信号域不匹配"
             self._log("error", f"应用方案 {profile.name} 失败：{reason}")
@@ -723,6 +794,8 @@ class AutomationEngine:
                 results[key] = str(exc)
                 self._log("error", f"应用方案 {profile.name} 失败：{exc}")
         if results and all(v is None for v in results.values()):
+            self._domain_pending = None
+            self._domain_pending_key = None
             scope = "全部显示器" if len(results) > 1 else "显示器"
             self._log("info", f"已应用画质方案「{profile.name}」到 {scope}")
             try:

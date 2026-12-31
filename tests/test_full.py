@@ -1746,7 +1746,7 @@ def main():
     qp._outside_since = time.monotonic() - 1.0
     qp._tick()
     check(not qp.isVisible() and qp.ball.isVisible(),
-          "鼠标移出后面板自动收起并保留悬浮球")
+          f"鼠标移出后面板自动收起并保留悬浮球 (vis={qp.isVisible()} ball={qp.ball.isVisible()} sticky={qp._sticky} menu={qp._menu_open} drag={qp.ball.is_dragging()} btns={QApplication.mouseButtons()} popup={QApplication.activePopupWidget()})")
     del qp._cursor_inside
 
     # 固定打开
@@ -2269,7 +2269,8 @@ def main():
               "缺少 MtkDirectTool.jar 时仅关画面三个入口全部禁用并给出提示")
         SCOFF.find_mtk_tool_jar = lambda: _jar
 
-        # 连接中断：复位假熄屏状态、停止输入监听
+        # 连接中断：复位界面假熄屏状态、停止输入监听；面板物理上可能仍关闭，
+        # 自动化保持暂停直到重连后硬件回读确认（避免断线瞬间误套预设）
         win._set_screen_off_state(True)
         _orig_conn = win.manager.connected_sessions
         win.manager.connected_sessions = lambda: []
@@ -2278,9 +2279,10 @@ def main():
         finally:
             win.manager.connected_sessions = _orig_conn
         check(not win._screen_off and not win._screen_off_timer.isActive()
-              and not win.automation.screen_off_online
+              and win.automation.screen_off_online
               and win.ov_screen_off_label.text() == "未连接",
-              "连接中断时自动复位假熄屏状态并停止输入监听")
+              "连接中断时复位界面假熄屏状态并停止输入监听，自动化保持暂停等待重连回读")
+        win._set_screen_off_state(False)
 
         # 19.5 Raw Input：只认本地物理键鼠，远程控制（VHF / RDP 等虚拟键鼠）不点亮
         from ui.raw_input import classify_device_name
@@ -2326,7 +2328,7 @@ def main():
             check(win._screen_off
                   and sum("已忽略远程 / 虚拟键鼠输入" in m
                           for m in _logs_so[_logs_before:]) == 1,
-                  "远程控制 / 虚拟键鼠（VHF）不点亮画面且只提示一次")
+                  f"远程控制 / 虚拟键鼠（VHF）不点亮画面且只提示一次 (off={win._screen_off} busy={win._screen_off_busy} remote={win._remote_mode} ign={win._screen_off_ignored_logged} logs={_logs_so[_logs_before:]})")
             win._on_screen_off_input_event(
                 True, r"\\?\HID#VID_046D&PID_C547&MI_00#9&1ed190a0&0&0000")
             _wait_so(lambda: not win._screen_off and not win._screen_off_busy)
@@ -3894,6 +3896,9 @@ def main():
     _o_remote27 = _W27.is_remote_session
     _o_remactive27 = _W27.remote_session_active
     _o_remdisc27 = _W27.remote_session_disconnected
+    _o_connstate27 = _W27.session_connect_state
+    _HDR27 = AUTO.WIN_HDR
+    _o_blocks27 = _HDR27.session_blocks_hdr_switch
     _o_find27 = SCOFF.find_mtk_tool_jar
     _o_set27 = SCOFF.set_screen_off
     _o_tickfn27 = SCOFF.last_input_tick
@@ -4098,10 +4103,187 @@ def main():
               and (_RI27.session_connect_state() is None
                    or isinstance(_RI27.session_connect_state(), int)),
               "会话连接状态查询返回 int/None，远程活动 / 断开判定返回 bool")
+
+        # 27.4 非交互式会话（已断开的远程会话）暂缓 Windows HDR 切换：不报错、不误记手动调整，
+        #      进入本地控制台会话后自动重试；断线重连期间自动化保持暂停；仅关画面写入以回读为准
+        _W27.is_remote_session = lambda: True
+        _W27.session_connect_state = lambda: 4
+        _W27.remote_session_active = lambda: False
+        win._remote_mode = False
+        win._remote_restore_pending = False
+        win._apply_config_freeze(False)
+        win._set_screen_off_state(False)
+        _ctrl27.snapshot.signal_is_hdr = True
+        _t27.is_hdr = True
+        _p27c = AUTO.Profile(name="暂缓套用测试",
+                             values={"picture_mode": 2, "backlight": 61},
+                             apply_audio=False, apply_light=False)
+        AUTO.save_profiles([_p27c])
+        _now27c = time.localtime()
+        _now27c_m = _now27c.tm_hour * 60 + _now27c.tm_min
+        AUTO.save_rules([AUTO.ScheduleRule(id="defer27", profile_name="暂缓套用测试",
+                                           start=_fmt27(_now27c_m - 60),
+                                           end=_fmt27(_now27c_m + 60), enabled=True)])
+        _HDR27.session_blocks_hdr_switch = lambda: True
+        _s27c = load_settings()
+        _s27c["auto_switch_windows_hdr"] = True
+        save_settings(_s27c)
+        _eng_win27._bootstrapped = True
+        _eng_win27._override_logged = None
+        _eng_win27._domain_pending = None
+        _eng_win27._domain_pending_key = None
+        _t27.clear(); _logs27.clear()
+        _ok27c = _eng_win27.restore_active_if_any("非交互测试")
+        check(not _ok27c and not any(c == "backlight.set" for c, _ in _t27.commands)
+              and _eng_win27._domain_pending == "暂缓套用测试"
+              and any("暂缓套用「暂缓套用测试」" in m for m in _logs27)
+              and not any("应用方案 暂缓套用测试 失败" in m for m in _logs27),
+              "非交互式会话无法切换 Windows HDR 时暂缓套用预设（不写入、不报错误）")
+        _logs27.clear()
+        _eng_win27.enforce_active_rule()
+        check(not any("检测到临时手动调整" in m for m in _logs27),
+              "暂缓套用期间不把信号域不一致误判为临时手动调整")
+        _t27.clear(); _logs27.clear()
+        _eng_win27.notify_connected()
+        check(not any(c == "backlight.set" for c, _ in _t27.commands)
+              and any("继续暂缓套用「暂缓套用测试」" in m for m in _logs27),
+              "暂缓套用期间重连不重复报错，继续暂缓")
+        # 会话恢复可交互（Windows HDR 已切换为 SDR）后自动重试
+        _HDR27.session_blocks_hdr_switch = lambda: False
+        _ctrl27.snapshot.signal_is_hdr = False
+        _t27.is_hdr = False
+        _t27.clear(); _logs27.clear()
+        _ok27d = _eng_win27.retry_deferred("进入本地控制台会话")
+        _backs27c = [p.get("value") for c, p in _t27.commands if c == "backlight.set"]
+        check(_ok27d and _backs27c and _backs27c[-1] == 61
+              and _eng_win27._domain_pending is None
+              and any("进入本地控制台会话：按定时任务" in m for m in _logs27),
+              "进入本地控制台会话后自动重试此前暂缓的预设套用")
+        # 窗口状态机：会话由非交互式恢复为本地控制台会话时触发重试
+        win._set_screen_off_state(False)
+        _ctrl27.snapshot.signal_is_hdr = False
+        _t27.is_hdr = False
+        _eng_win27._domain_pending = "暂缓套用测试"
+        _eng_win27._domain_pending_key = "defer27|测试"
+        win._last_session_interactive = None
+        _W27.is_remote_session = lambda: True
+        _W27.session_connect_state = lambda: 4
+        win._check_remote_mode()
+        check(win._last_session_interactive is False
+              and not win._session_can_switch_hdr(),
+              "已断开的远程桌面会话判定为不可切换 Windows HDR")
+        _t27.clear(); _logs27.clear()
+        _W27.is_remote_session = lambda: False
+        _W27.session_connect_state = lambda: 0
+        win._check_remote_mode()
+        _deadline27c = time.monotonic() + 3.0
+        while time.monotonic() < _deadline27c and _eng_win27._domain_pending:
+            pump(app, 0.05)
+        check(win._last_session_interactive is True
+              and _eng_win27._domain_pending is None
+              and any("进入本地控制台会话：按定时任务" in m for m in _logs27),
+              "窗口检测到会话恢复为本地控制台会话后自动重试暂缓的预设")
+        # 断线重连期间：面板仍可能处于仅关画面，自动化保持暂停直到回读确认
+        _host27d = win._primary_connected_host()
+        win._set_screen_off_state(True)
+        _oc27 = win.manager.connected_sessions
+        win.manager.connected_sessions = lambda: []
+        try:
+            win._on_monitor_status("连接中断")
+        finally:
+            win.manager.connected_sessions = _oc27
+        _paused_on_disc = (not win._screen_off and win.automation.screen_off_online)
+        win._on_screen_off_state_read(_host27d, (True, "1"))
+        _released_on_read = not win.automation.screen_off_online
+        win._set_screen_off_state(True)
+        win.manager.connected_sessions = lambda: []
+        try:
+            win._on_monitor_status("连接中断")
+        finally:
+            win.manager.connected_sessions = _oc27
+        win._screen_off_sync_retries = 3
+        win._on_screen_off_state_read(_host27d, (False, "模拟 TvService 忙"))
+        check(_paused_on_disc and _released_on_read and not win.automation.screen_off_online,
+              "断线期间保持自动化暂停，回读确认亮屏或多次失败后释放暂停")
+        # 面板点亮后自动重试此前因非交互式会话暂缓的预设
+        _eng_win27._domain_pending = "暂缓套用测试"
+        _eng_win27._domain_pending_key = "defer27|点亮"
+        _t27.clear(); _logs27.clear()
+        win._set_screen_off_state(False)
+        _deadline27d = time.monotonic() + 3.0
+        while time.monotonic() < _deadline27d and _eng_win27._domain_pending:
+            pump(app, 0.05)
+        check(_eng_win27._domain_pending is None
+              and any("画面点亮：按定时任务" in m for m in _logs27),
+              "面板点亮后自动重试此前因非交互式会话暂缓的预设套用")
+        # 仅关画面：写入结果行被旧日志干扰 / 面板切换异步生效时，以回读为准判定成功
+        class _StaleLogTvAdb:
+            def __init__(self):
+                self.value = 1
+                self.last = ""
+
+            def connect(self, host, port=5555):
+                return True, "connected"
+
+            def run(self, args, timeout=20.0):
+                return 0, ""
+
+            def shell(self, serial, cmd, timeout=15.0):
+                if "logcat -c" in cmd:
+                    return ""
+                if "TvService" in cmd and "gpro_screen_off.sh" in cmd:
+                    if "${IFS}off" in cmd:
+                        self.value = 0
+                        self.last = f"MtkDirectTool: RESULT: GET {SCOFF.AUDIO_ONLY_KEY} = 1"
+                    elif "${IFS}on" in cmd:
+                        self.value = 1
+                        self.last = (f"MtkDirectTool: RESULT: SET {SCOFF.AUDIO_ONLY_KEY} "
+                                     f"to 1 (isUpdate=3), return: 0")
+                    else:
+                        self.last = (f"MtkDirectTool: RESULT: GET {SCOFF.AUDIO_ONLY_KEY} "
+                                     f"= {self.value}")
+                elif "logcat -d" in cmd:
+                    return self.last
+                return ""
+
+        class _SlowTvAdb(_StaleLogTvAdb):
+            def __init__(self):
+                super().__init__()
+                self.pending = 0
+
+            def shell(self, serial, cmd, timeout=15.0):
+                if "TvService" in cmd and "gpro_screen_off.sh" in cmd and "${IFS}off" in cmd:
+                    self.pending = 2      # 前两次回读仍是旧值
+                    self.last = (f"MtkDirectTool: RESULT: SET {SCOFF.AUDIO_ONLY_KEY} "
+                                 f"to 0 (isUpdate=3), return: 0")
+                    return ""
+                if "TvService" in cmd and "gpro_screen_off.sh" in cmd and "${IFS}get" in cmd:
+                    if self.pending > 0:
+                        self.pending -= 1
+                        val = 1 if self.pending > 0 else 0
+                        self.value = val
+                    else:
+                        val = self.value
+                    self.last = f"MtkDirectTool: RESULT: GET {SCOFF.AUDIO_ONLY_KEY} = {val}"
+                    return ""
+                return super().shell(serial, cmd, timeout)
+
+        SCOFF.reset_cache()
+        _ok_stale, _msg_stale = SCOFF.set_screen_off(
+            "10.0.0.21", True, runner=_StaleLogTvAdb(), jar=_jar)
+        check(_ok_stale and "仅关画面" in _msg_stale,
+              f"写入结果行被旧日志干扰时以硬件回读为准判定成功 (got=({_ok_stale}, {_msg_stale!r}))")
+        SCOFF.reset_cache()
+        _ok_slow, _msg_slow = SCOFF.set_screen_off(
+            "10.0.0.22", True, runner=_SlowTvAdb(), jar=_jar)
+        check(_ok_slow and "仅关画面" in _msg_slow,
+              f"面板切换异步生效时轮询回读直到目标值 (got=({_ok_slow}, {_msg_slow!r}))")
     finally:
         _W27.is_remote_session = _o_remote27
         _W27.remote_session_active = _o_remactive27
         _W27.remote_session_disconnected = _o_remdisc27
+        _W27.session_connect_state = _o_connstate27
+        _HDR27.session_blocks_hdr_switch = _o_blocks27
         SCOFF.find_mtk_tool_jar = _o_find27
         SCOFF.set_screen_off = _o_set27
         SCOFF.last_input_tick = _o_tickfn27
@@ -4113,6 +4295,7 @@ def main():
         win._remote_off_auto_done = False
         win._remote_off_fail_at = 0.0
         win._remote_restore_pending = False
+        win._last_session_interactive = None
         win._set_screen_off_auto_wake(_o_wake27)
         win._screen_off_auto_minutes = _o_minutes27
         win._last_local_input_at = _o_lastin27
@@ -4123,6 +4306,8 @@ def main():
         try:
             win.automation.set_frozen(False)
             win.automation._override_logged = None
+            win.automation._domain_pending = None
+            win.automation._domain_pending_key = None
             if "_o_eng_log27" in locals():
                 win.automation.on_log = _o_eng_log27
             if "_o_ctrl_log27" in locals():

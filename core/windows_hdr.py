@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
 import time
 from ctypes import wintypes
@@ -50,8 +51,62 @@ REMOTE_SESSION_ERROR = (
     "当前为远程桌面会话，Windows HDR 无法在远程会话中切换；"
     "请在主机本地会话操作，或在显示器端手动切换信号域"
 )
+NON_INTERACTIVE_SESSION_ERROR = (
+    "当前会话不是可交互的本地控制台会话（例如已断开的远程桌面会话），"
+    "暂时无法切换 Windows HDR；进入本地控制台会话后会自动套用"
+)
+
+_SM_REMOTESESSION = 0x1000
+_WTS_CONNECT_STATE = 8      # WTS_INFO_CLASS.WTSConnectState
+_WTS_ACTIVE = 0             # WTS_CONNECTSTATE_CLASS.WTSActive
 
 _ACTION_LOCK = threading.RLock()
+
+
+def session_is_interactive() -> bool:
+    """当前进程所在 Windows 会话是否可用于 DisplayConfig（交互式本地会话）。
+
+    已断开的远程桌面会话（WTSDisconnected）与远程桌面会话本身无法枚举 / 写入
+    显示路径（QueryDisplayConfig 返回 code=5）；查询失败时按可用处理，由实际
+    调用结果判断。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        if ctypes.windll.user32.GetSystemMetrics(_SM_REMOTESESSION):
+            return False
+        k32 = ctypes.windll.kernel32
+        wts = ctypes.windll.wtsapi32
+        k32.ProcessIdToSessionId.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        k32.ProcessIdToSessionId.restype = wintypes.BOOL
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        sid = wintypes.DWORD(0)
+        if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(sid)):
+            return True
+        buf = ctypes.c_void_p()
+        size = wintypes.DWORD(0)
+        if not wts.WTSQuerySessionInformationW(
+                None, sid.value, _WTS_CONNECT_STATE, ctypes.byref(buf), ctypes.byref(size)):
+            return True
+        try:
+            if not buf.value or size.value < ctypes.sizeof(ctypes.c_int):
+                return True
+            state = int(ctypes.c_int.from_address(buf.value).value)
+        finally:
+            wts.WTSFreeMemory(buf)
+        return state == _WTS_ACTIVE
+    except Exception:
+        return True
+
+
+def session_blocks_hdr_switch() -> bool:
+    """当前会话是否暂时无法切换 Windows HDR（已断开的远程会话 / 非交互式会话）。"""
+    return not session_is_interactive()
 
 
 class WindowsHdrError(RuntimeError):

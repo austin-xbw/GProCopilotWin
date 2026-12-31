@@ -204,18 +204,58 @@ def set_screen_off(host: str, off: bool, *, runner: Optional[AdbRunner] = None,
     if not ok:
         return False, err
     mode = "off" if off else "on"
-    result = _run_script(runner, serial, mode)
-    m = _SET_RE.search(result)
-    if not m or int(m.group(2)) != 0:
-        return False, f"写入 {AUDIO_ONLY_KEY}={0 if off else 1} 失败（{result or '无响应'}）"
     want = 0 if off else 1
-    verify = _run_script(runner, serial, "get")
-    vm = _GET_RE.search(verify)
-    if not vm or int(vm.group(1)) != want:
-        return False, f"硬件回读不一致（期望 {want}，实际 {vm.group(1) if vm else '无响应'}）"
-    if off:
-        return True, "面板已关闭（仅关画面），Android / Wi‑Fi / Agent 保持在线"
-    return True, "面板已点亮"
+    last_result = ""
+
+    def _write_once() -> tuple[bool, bool]:
+        """执行一次写入，返回 (返回码是否成功, 结果行是否可靠解析)。"""
+        nonlocal last_result
+        last_result = _run_script(runner, serial, mode)
+        m = _SET_RE.search(last_result)
+        if m:
+            return int(m.group(2)) == 0, True
+        return False, False
+
+    def _read_state() -> Optional[int]:
+        verify = _run_script(runner, serial, "get")
+        vm = _GET_RE.search(verify)
+        return int(vm.group(1)) if vm else None
+
+    def _wait_state(timeout: float) -> Optional[int]:
+        """轮询硬件回读：面板切换可能异步生效（需数秒），直到读到目标值或超时。"""
+        deadline = time.monotonic() + timeout
+        actual: Optional[int] = None
+        while True:
+            actual = _read_state()
+            if actual == want or time.monotonic() >= deadline:
+                return actual
+            time.sleep(0.8)
+
+    def _ok_message() -> str:
+        if off:
+            return "面板已关闭（仅关画面），Android / Wi‑Fi / Agent 保持在线"
+        return "面板已点亮"
+
+    ok_code, parsed = _write_once()
+    if parsed and not ok_code:
+        # 工具明确返回失败：再写一次，仍失败才上报
+        ok_code, parsed = _write_once()
+        if parsed and not ok_code:
+            return False, f"写入 {AUDIO_ONLY_KEY}={want} 失败（{last_result or '无响应'}）"
+    actual = _wait_state(6.0)
+    if actual == want:
+        return True, _ok_message()
+    if not parsed:
+        # 结果行不可靠（例如被旧日志干扰或日志缓冲未清）：再写一次并用回读判定
+        ok_code, parsed = _write_once()
+        if parsed and not ok_code:
+            return False, f"写入 {AUDIO_ONLY_KEY}={want} 失败（{last_result or '无响应'}）"
+        actual = _wait_state(4.0)
+        if actual == want:
+            return True, _ok_message()
+        if not parsed:
+            return False, f"写入 {AUDIO_ONLY_KEY}={want} 失败（{last_result or '无响应'}）"
+    return False, f"硬件回读不一致（期望 {want}，实际 {actual if actual is not None else '无响应'}）"
 
 
 def last_input_tick() -> Optional[int]:
